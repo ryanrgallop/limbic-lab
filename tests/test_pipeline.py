@@ -18,7 +18,7 @@ from limbic_lab.extract import (
     merge_sessions_chronologically,
     split_sessions_chronologically,
 )
-from limbic_lab.judge import parse_judge_json
+from limbic_lab.judge import parse_judge_json, sanitize_judge_text
 from limbic_lab.replay import select_diverse_turns
 from limbic_lab.schema import ContextTurn, PreferencePair, TurnEpisode
 from limbic_lab.train import (
@@ -124,6 +124,8 @@ def test_parse_judge_json_variants() -> None:
 
     v3 = parse_judge_json("not valid json")
     assert v3.action == "skip"
+    assert "<｜deepseek_image｜>" not in sanitize_judge_text("log: <｜deepseek_image｜> end")
+    assert "<|image|>" not in sanitize_judge_text("tok <|image|>")
 
 
 def test_replay_batch_sampling() -> None:

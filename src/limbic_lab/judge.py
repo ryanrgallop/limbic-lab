@@ -10,6 +10,13 @@ from limbic_lab.prompts import build_judge_messages
 from limbic_lab.schema import JudgeVerdict, TurnEpisode
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_RESERVED_SPECIAL_TOKEN_RE = re.compile(r"<([|｜][^<>|｜]{1,40}[|｜])>")
+
+
+def sanitize_judge_text(text: str) -> str:
+    # Escape literal reserved multimodal tokens (e.g. from tokenizer logs) so OpenAI-compatible
+    # vLLM servers do not reject plain text with HTTP 400 image-block errors.
+    return _RESERVED_SPECIAL_TOKEN_RE.sub(r"< \1 >", text)
 
 
 def parse_judge_json(raw: str) -> JudgeVerdict:
@@ -79,6 +86,10 @@ class OpenAIJudgeClient:
             max_context_turns=max_context_turns,
             max_context_chars=max_context_chars,
         )
+        messages = [
+            {"role": m["role"], "content": sanitize_judge_text(m["content"])}
+            for m in messages
+        ]
         url = self.base_url.rstrip("/") + "/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"}
         payload = {
@@ -86,10 +97,18 @@ class OpenAIJudgeClient:
             "messages": messages,
             "temperature": self.temperature,
         }
-        with httpx.Client(timeout=self.timeout_seconds) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            body = resp.json()
+        try:
+            with httpx.Client(timeout=self.timeout_seconds) as client:
+                resp = client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                body = resp.json()
+        except httpx.HTTPError as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", "err")
+            return JudgeVerdict(
+                action="skip",
+                reason=f"judge_http_error:{status}",
+                raw_response=str(exc),
+            )
 
         choices = body.get("choices") or []
         content = ""
