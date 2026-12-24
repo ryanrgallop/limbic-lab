@@ -17,7 +17,7 @@ from limbic_lab.extract import (
     write_episodes_jsonl,
 )
 from limbic_lab.judge import OpenAIJudgeClient
-from limbic_lab.replay import load_split, run_offline_replay
+from limbic_lab.replay import load_split, run_offline_replay, select_diverse_turns
 from limbic_lab.schema import default_data_dir
 from limbic_lab.server import create_app
 from limbic_lab.sidecar import SidecarModel
@@ -85,10 +85,18 @@ def _cmd_extract(args: argparse.Namespace) -> None:
 def _cmd_replay(args: argparse.Namespace) -> None:
     data_dir = Path(args.data_dir).expanduser()
     train_eps, eval_eps = load_split(data_dir)
-    if args.max_train_turns:
-        train_eps = train_eps[-args.max_train_turns :]
-    if args.max_eval_turns:
-        eval_eps = eval_eps[: args.max_eval_turns]
+    train_eps = select_diverse_turns(
+        train_eps,
+        max_turns_per_session=args.max_turns_per_session,
+        max_total=args.max_train_turns,
+        from_end=True,
+    )
+    eval_eps = select_diverse_turns(
+        eval_eps,
+        max_turns_per_session=args.max_turns_per_session,
+        max_total=args.max_eval_turns,
+        from_end=False,
+    )
 
     run_id = args.run_id or datetime.now(timezone.utc).strftime("run-%Y%m%d-%H%M%S")
     run_dir = data_dir / "runs" / run_id
@@ -112,6 +120,7 @@ def _cmd_replay(args: argparse.Namespace) -> None:
         ),
         prompt_mode=args.prompt_mode,
         max_context_turns=args.max_context_turns,
+        max_context_chars=args.max_context_chars,
     )
     judge = OpenAIJudgeClient(
         base_url=args.judge_url,
@@ -127,6 +136,7 @@ def _cmd_replay(args: argparse.Namespace) -> None:
         candidate_count=args.candidates,
         max_hunch_tokens=args.max_hunch_tokens,
         update_every=args.update_every,
+        val_every=args.val_every,
     )
     print(json.dumps({"run_dir": str(run_dir), **stats}, indent=2))
 
@@ -152,6 +162,7 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         ),
         prompt_mode=args.prompt_mode,
         max_context_turns=args.max_context_turns,
+        max_context_chars=args.max_context_chars,
     )
     judge = (
         OpenAIJudgeClient(
@@ -176,7 +187,8 @@ def _cmd_serve(args: argparse.Namespace) -> None:
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--prompt-mode", choices=["instruct", "base"], default="instruct")
-    parser.add_argument("--max-context-turns", type=int, default=6)
+    parser.add_argument("--max-context-turns", type=int, default=2)
+    parser.add_argument("--max-context-chars", type=int, default=1200)
     parser.add_argument("--max-hunch-tokens", type=int, default=96)
     parser.add_argument("--candidates", type=int, default=3)
     parser.add_argument("--lora-layers", type=int, default=16)
@@ -187,7 +199,7 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--nll-weight", type=float, default=0.2)
     parser.add_argument("--steps-per-update", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--replay-ratio", type=float, default=0.75)
+    parser.add_argument("--replay-ratio", type=float, default=0.5)
     parser.add_argument("--update-every", type=int, default=2)
     parser.add_argument("--judge-url", default=os.environ.get("LIMBIC_JUDGE_URL", ""))
     parser.add_argument("--judge-model", default=os.environ.get("LIMBIC_JUDGE_MODEL", ""))
@@ -216,8 +228,10 @@ def main() -> None:
     p_rep = sub.add_parser("replay")
     _add_model_args(p_rep)
     p_rep.add_argument("--run-id", default="")
+    p_rep.add_argument("--max-turns-per-session", type=int, default=0)
     p_rep.add_argument("--max-train-turns", type=int, default=0)
     p_rep.add_argument("--max-eval-turns", type=int, default=0)
+    p_rep.add_argument("--val-every", type=int, default=4)
     p_rep.set_defaults(func=_cmd_replay)
 
     p_srv = sub.add_parser("serve")

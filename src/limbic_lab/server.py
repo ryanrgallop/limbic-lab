@@ -99,6 +99,7 @@ def create_app(
                     live_hunch=req.live_hunch,
                     candidate_hunches=candidates,
                     max_context_turns=sidecar.max_context_turns,
+                    max_context_chars=sidecar.max_context_chars,
                 )
                 if verdict.action == "skip":
                     stats["skipped"] += 1

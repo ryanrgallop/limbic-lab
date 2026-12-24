@@ -19,12 +19,14 @@ from limbic_lab.extract import (
     split_sessions_chronologically,
 )
 from limbic_lab.judge import parse_judge_json
-from limbic_lab.schema import PreferencePair
+from limbic_lab.replay import select_diverse_turns
+from limbic_lab.schema import ContextTurn, PreferencePair, TurnEpisode
 from limbic_lab.train import (
     LoRAConfig,
     TrainConfig,
     completion_logprob,
     dpo_micro_update,
+    evaluate_preference_pairs,
     lora_disabled,
     sample_replay_batch,
     save_lora_adapter,
@@ -129,11 +131,26 @@ def test_replay_batch_sampling() -> None:
         PreferencePair(f"old-{i}", "s", i, "", "p", "c", "r", "ranked")
         for i in range(10)
     ]
-    new = [PreferencePair("new-0", "s", 10, "", "p", "c", "r", "grounded_fallback")]
+    new = [
+        PreferencePair("new-0", "s", 10, "", "p", "c", "r", "grounded_fallback"),
+        PreferencePair("new-1", "s", 11, "", "p", "c", "r", "ranked"),
+    ]
     batch = sample_replay_batch(new, older + new, batch_size=4, replay_ratio=0.75, rng=random.Random(1))
     assert len(batch) == 4
-    assert any(p.pair_id == "new-0" for p in batch)
-    assert sum(1 for p in batch if p.pair_id.startswith("old-")) == 3
+    assert {p.pair_id for p in batch if p.pair_id.startswith("new-")} == {"new-0", "new-1"}
+    assert sum(1 for p in batch if p.pair_id.startswith("old-")) == 2
+
+
+def test_select_diverse_turns() -> None:
+    eps = [
+        TurnEpisode(f"s{s}", t, "", "omb", [ContextTurn("user", "hi")], f"q{s}-{t}", "a")
+        for s in range(5)
+        for t in range(4)
+    ]
+    picked = select_diverse_turns(eps, max_turns_per_session=2, max_total=6, from_end=True)
+    assert len(picked) == 6
+    assert {e.session_id for e in picked} == {"s2", "s3", "s4"}
+    assert all(e.turn_index in (0, 1) for e in picked)
 
 
 def test_dpo_micro_update_and_lora_toggle(tmp_path: Path) -> None:
@@ -168,6 +185,11 @@ def test_dpo_micro_update_and_lora_toggle(tmp_path: Path) -> None:
 
     assert m2["margin"] > 0.0
     assert m2["loss"] < m1["loss"]
+
+    val = evaluate_preference_pairs(model, tok, [pair], cfg)
+    assert val["count"] == 1
+    assert val["accuracy"] == 1.0
+    assert val["margin"] > 0.0
 
     with lora_disabled(model):
         ref_after, _ = completion_logprob(model, p_ids, c_ids)

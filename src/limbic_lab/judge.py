@@ -69,13 +69,15 @@ class OpenAIJudgeClient:
         episode: TurnEpisode,
         live_hunch: str,
         candidate_hunches: list[str],
-        max_context_turns: int = 6,
+        max_context_turns: int = 2,
+        max_context_chars: int = 1200,
     ) -> JudgeVerdict:
         messages = build_judge_messages(
             episode=episode,
             live_hunch=live_hunch,
             candidate_hunches=candidate_hunches,
             max_context_turns=max_context_turns,
+            max_context_chars=max_context_chars,
         )
         url = self.base_url.rstrip("/") + "/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"}

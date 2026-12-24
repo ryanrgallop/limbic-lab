@@ -157,15 +157,78 @@ def sample_replay_batch(
     new_ids = {p.pair_id for p in new_pairs}
     older = [p for p in replay_buffer if p.pair_id not in new_ids]
 
-    target_replay = min(len(older), int(round(batch_size * replay_ratio)))
-    target_new = min(len(new_pairs), max(1, batch_size - target_replay))
-
-    chosen_new = rng.sample(new_pairs, target_new) if len(new_pairs) > target_new else list(new_pairs)
-    remaining = max(0, batch_size - len(chosen_new))
-    replay_pick = rng.sample(older, min(len(older), remaining)) if remaining > 0 else []
+    # Always train on all pending new pairs (up to batch_size) so newly gated lessons
+    # are never silently skipped, then fill remaining slots with older replay pairs.
+    chosen_new = (
+        rng.sample(new_pairs, batch_size)
+        if len(new_pairs) > batch_size
+        else list(new_pairs)
+    )
+    max_replay_slots = max(0, batch_size - len(chosen_new))
+    desired_replay = int(round(batch_size * replay_ratio))
+    target_replay = min(len(older), max_replay_slots, max(desired_replay, max_replay_slots))
+    replay_pick = rng.sample(older, target_replay) if target_replay > 0 else []
     batch = chosen_new + replay_pick
     rng.shuffle(batch)
     return batch
+
+
+def evaluate_preference_pairs(
+    model: nn.Module,
+    tokenizer,
+    pairs: list[PreferencePair],
+    cfg: TrainConfig,
+) -> dict[str, float]:
+    if not pairs:
+        return {
+            "count": 0,
+            "loss": 0.0,
+            "dpo_loss": 0.0,
+            "nll_loss": 0.0,
+            "margin": 0.0,
+            "accuracy": 0.0,
+        }
+
+    encoded = [_encode_pair(tokenizer, p) for p in pairs]
+    ref_scores: list[tuple[float, float]] = []
+    model.eval()
+    with lora_disabled(model):
+        for prompt_ids, chosen_ids, rejected_ids in encoded:
+            ref_c, _ = completion_logprob(model, prompt_ids, chosen_ids)
+            ref_r, _ = completion_logprob(model, prompt_ids, rejected_ids)
+            mx.eval(ref_c, ref_r)
+            ref_scores.append((float(ref_c.item()), float(ref_r.item())))
+    mx.clear_cache()
+
+    sum_dpo = 0.0
+    sum_nll = 0.0
+    sum_margin = 0.0
+    wins = 0
+    for (prompt_ids, chosen_ids, rejected_ids), (ref_c, ref_r) in zip(encoded, ref_scores):
+        pol_c_arr, nll_c_arr = completion_logprob(model, prompt_ids, chosen_ids)
+        pol_r_arr, _ = completion_logprob(model, prompt_ids, rejected_ids)
+        mx.eval(pol_c_arr, nll_c_arr, pol_r_arr)
+
+        margin = (float(pol_c_arr.item()) - ref_c) - (float(pol_r_arr.item()) - ref_r)
+        dpo_l = float((-nn.log_sigmoid(mx.array(cfg.beta * margin, dtype=mx.float32))).item())
+        sum_dpo += dpo_l
+        sum_nll += float(nll_c_arr.item())
+        sum_margin += margin
+        if margin > 0.0:
+            wins += 1
+    mx.clear_cache()
+
+    n = float(len(encoded))
+    mean_dpo = sum_dpo / n
+    mean_nll = sum_nll / n
+    return {
+        "count": len(encoded),
+        "loss": mean_dpo + cfg.nll_weight * mean_nll,
+        "dpo_loss": mean_dpo,
+        "nll_loss": mean_nll,
+        "margin": sum_margin / n,
+        "accuracy": wins / n,
+    }
 
 
 def dpo_micro_update(

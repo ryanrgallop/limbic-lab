@@ -9,9 +9,82 @@ from pathlib import Path
 
 from limbic_lab.extract import read_episodes_jsonl
 from limbic_lab.judge import OpenAIJudgeClient
+from limbic_lab.prompts import render_context
 from limbic_lab.schema import PreferencePair, TurnEpisode
 from limbic_lab.sidecar import SidecarModel
 from limbic_lab.train import ReplayBuffer, sample_replay_batch
+
+
+def select_diverse_turns(
+    episodes: list[TurnEpisode],
+    max_turns_per_session: int = 0,
+    max_total: int = 0,
+    from_end: bool = True,
+) -> list[TurnEpisode]:
+    if max_turns_per_session > 0:
+        counts: dict[str, int] = {}
+        filtered: list[TurnEpisode] = []
+        for ep in episodes:
+            seen = counts.get(ep.session_id, 0)
+            if seen < max_turns_per_session:
+                filtered.append(ep)
+                counts[ep.session_id] = seen + 1
+    else:
+        filtered = list(episodes)
+
+    if max_total > 0 and len(filtered) > max_total:
+        filtered = filtered[-max_total:] if from_end else filtered[:max_total]
+    return filtered
+
+
+def _is_none_hunch(text: str) -> bool:
+    return text.strip().upper().rstrip(".") == "NONE"
+
+
+def _build_fixed_val_pairs(
+    sidecar: SidecarModel,
+    judge: OpenAIJudgeClient,
+    eval_episodes: list[TurnEpisode],
+    candidate_count: int,
+    max_hunch_tokens: int,
+) -> list[PreferencePair]:
+    """Creates a frozen held-out preference set using only untrained base samples before any LoRA step."""
+    pairs: list[PreferencePair] = []
+    for ep in eval_episodes:
+        prompt = sidecar.format_prompt(ep.context_turns, ep.query)
+        live = sidecar.generate_hunch(
+            prompt,
+            max_tokens=max_hunch_tokens,
+            temperature=0.0,
+            use_base_only=True,
+        )
+        cands = sidecar.sample_candidates(
+            prompt,
+            count=candidate_count,
+            max_tokens=max_hunch_tokens,
+        )
+        verdict = judge.evaluate(
+            episode=ep,
+            live_hunch=live,
+            candidate_hunches=cands,
+            max_context_turns=sidecar.max_context_turns,
+            max_context_chars=sidecar.max_context_chars,
+        )
+        if verdict.action != "skip":
+            pairs.append(
+                PreferencePair(
+                    pair_id=f"val-{len(pairs)}",
+                    session_id=ep.session_id,
+                    turn_index=ep.turn_index,
+                    created_at=ep.created_at,
+                    prompt=prompt,
+                    chosen=verdict.chosen,
+                    rejected=verdict.rejected,
+                    source=verdict.action,
+                    reason=verdict.reason,
+                )
+            )
+    return pairs
 
 
 def run_offline_replay(
@@ -23,6 +96,7 @@ def run_offline_replay(
     candidate_count: int = 3,
     max_hunch_tokens: int = 96,
     update_every: int = 2,
+    val_every: int = 4,
     seed: int = 42,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -30,9 +104,36 @@ def run_offline_replay(
     events_path = run_dir / "replay_events.jsonl"
     rng = random.Random(seed)
 
+    val_pairs = _build_fixed_val_pairs(
+        sidecar=sidecar,
+        judge=judge,
+        eval_episodes=eval_episodes,
+        candidate_count=candidate_count,
+        max_hunch_tokens=max_hunch_tokens,
+    )
+    (run_dir / "val_pairs.jsonl").write_text(
+        "\n".join(json.dumps(p.to_dict(), ensure_ascii=False) for p in val_pairs)
+        + ("\n" if val_pairs else ""),
+        encoding="utf-8",
+    )
+
+    val_curve: list[dict] = []
+    if val_pairs:
+        v0 = sidecar.evaluate_pairs(val_pairs)
+        val_curve.append({"update": 0, "turn": 0, **v0})
+        print(
+            f"[val update=0] pairs={len(val_pairs)} loss={v0['loss']:.3f} "
+            f"dpo={v0['dpo_loss']:.3f} nll={v0['nll_loss']:.2f} "
+            f"margin={v0['margin']:+.3f} acc={v0['accuracy']:.2f}",
+            flush=True,
+        )
+
     stats = {
         "train_turns": len(train_episodes),
+        "train_sessions": len({e.session_id for e in train_episodes}),
         "eval_turns": len(eval_episodes),
+        "eval_sessions": len({e.session_id for e in eval_episodes}),
+        "val_pairs": len(val_pairs),
         "skipped": 0,
         "judge_parse_errors": 0,
         "ranked": 0,
@@ -42,10 +143,37 @@ def run_offline_replay(
         "update_latency_s_avg": 0.0,
         "eval_changed_hunches": 0,
         "eval_unique_trained_hunches": 0,
+        "eval_base_none": 0,
+        "eval_trained_none": 0,
     }
     hunch_latencies: list[float] = []
     update_latencies: list[float] = []
     pending_new: list[PreferencePair] = []
+
+    def _run_update(turn_num: int) -> dict[str, float]:
+        batch = sample_replay_batch(
+            new_pairs=pending_new,
+            replay_buffer=replay_buffer.pairs,
+            batch_size=sidecar.train_cfg.batch_size,
+            replay_ratio=sidecar.train_cfg.replay_ratio,
+            rng=rng,
+        )
+        u0 = time.perf_counter()
+        metrics = sidecar.update_batch(batch)
+        update_latencies.append(time.perf_counter() - u0)
+        stats["updates"] += 1
+        pending_new.clear()
+
+        if val_pairs and val_every > 0 and stats["updates"] % val_every == 0:
+            vm = sidecar.evaluate_pairs(val_pairs)
+            val_curve.append({"update": stats["updates"], "turn": turn_num, **vm})
+            print(
+                f"[val update={stats['updates']}] loss={vm['loss']:.3f} "
+                f"dpo={vm['dpo_loss']:.3f} nll={vm['nll_loss']:.2f} "
+                f"margin={vm['margin']:+.3f} acc={vm['accuracy']:.2f}",
+                flush=True,
+            )
+        return metrics
 
     with events_path.open("w", encoding="utf-8") as log_fh:
         for idx, ep in enumerate(train_episodes):
@@ -63,6 +191,7 @@ def run_offline_replay(
                 live_hunch=live_hunch,
                 candidate_hunches=candidates,
                 max_context_turns=sidecar.max_context_turns,
+                max_context_chars=sidecar.max_context_chars,
             )
 
             event = {
@@ -98,19 +227,7 @@ def run_offline_replay(
                 pending_new.append(pair)
 
                 if len(pending_new) >= update_every:
-                    batch = sample_replay_batch(
-                        new_pairs=pending_new,
-                        replay_buffer=replay_buffer.pairs,
-                        batch_size=sidecar.train_cfg.batch_size,
-                        replay_ratio=sidecar.train_cfg.replay_ratio,
-                        rng=rng,
-                    )
-                    u0 = time.perf_counter()
-                    metrics = sidecar.update_batch(batch)
-                    update_latencies.append(time.perf_counter() - u0)
-                    stats["updates"] += 1
-                    event["train_metrics"] = metrics
-                    pending_new.clear()
+                    event["train_metrics"] = _run_update(idx + 1)
 
             log_fh.write(json.dumps(event, ensure_ascii=False) + "\n")
             log_fh.flush()
@@ -123,20 +240,26 @@ def run_offline_replay(
                 )
 
         if pending_new:
-            batch = sample_replay_batch(
-                new_pairs=pending_new,
-                replay_buffer=replay_buffer.pairs,
-                batch_size=sidecar.train_cfg.batch_size,
-                replay_ratio=sidecar.train_cfg.replay_ratio,
-                rng=rng,
-            )
-            u0 = time.perf_counter()
-            sidecar.update_batch(batch)
-            update_latencies.append(time.perf_counter() - u0)
-            stats["updates"] += 1
+            _run_update(len(train_episodes))
+
+    if val_pairs and (not val_curve or val_curve[-1]["update"] != stats["updates"]):
+        vm = sidecar.evaluate_pairs(val_pairs)
+        val_curve.append({"update": stats["updates"], "turn": len(train_episodes), **vm})
+        print(
+            f"[val final update={stats['updates']}] loss={vm['loss']:.3f} "
+            f"dpo={vm['dpo_loss']:.3f} nll={vm['nll_loss']:.2f} "
+            f"margin={vm['margin']:+.3f} acc={vm['accuracy']:.2f}",
+            flush=True,
+        )
 
     eval_rows: list[dict] = []
     for ep in eval_episodes:
+        ctx_rendered = render_context(
+            ep.context_turns,
+            max_turns=sidecar.max_context_turns,
+            max_chars=sidecar.max_context_chars,
+        )
+        ctx_chars = 0 if ctx_rendered == "(new session)" else len(ctx_rendered)
         prompt = sidecar.format_prompt(ep.context_turns, ep.query)
         base_hunch = sidecar.generate_hunch(
             prompt,
@@ -154,6 +277,7 @@ def run_offline_replay(
             {
                 "session_id": ep.session_id,
                 "turn_index": ep.turn_index,
+                "ctx_chars": ctx_chars,
                 "query": ep.query,
                 "base_hunch": base_hunch,
                 "trained_hunch": trained_hunch,
@@ -171,21 +295,38 @@ def run_offline_replay(
         1 for r in eval_rows if r["base_hunch"] != r["trained_hunch"]
     )
     stats["eval_unique_trained_hunches"] = len({r["trained_hunch"] for r in eval_rows if r["trained_hunch"]})
+    stats["eval_base_none"] = sum(1 for r in eval_rows if _is_none_hunch(r["base_hunch"]))
+    stats["eval_trained_none"] = sum(1 for r in eval_rows if _is_none_hunch(r["trained_hunch"]))
+    if val_curve:
+        stats["val_final_loss"] = round(val_curve[-1]["loss"], 4)
+        stats["val_final_margin"] = round(val_curve[-1]["margin"], 4)
+        stats["val_final_accuracy"] = round(val_curve[-1]["accuracy"], 4)
 
     (run_dir / "eval_comparison.json").write_text(
-        json.dumps({"stats": stats, "eval": eval_rows}, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(
+            {"stats": stats, "val_curve": val_curve, "eval": eval_rows},
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
         encoding="utf-8",
     )
-    _write_markdown_report(run_dir / "eval_report.md", stats, eval_rows)
+    _write_markdown_report(run_dir / "eval_report.md", stats, val_curve, eval_rows)
     return stats
 
 
-def _write_markdown_report(path: Path, stats: dict, eval_rows: list[dict]) -> None:
+def _write_markdown_report(
+    path: Path,
+    stats: dict,
+    val_curve: list[dict],
+    eval_rows: list[dict],
+) -> None:
     lines = [
         "# Sidecar Offline Replay Eval",
         "",
-        f"- Train turns: {stats['train_turns']}",
-        f"- Eval turns: {stats['eval_turns']}",
+        f"- Train turns: {stats['train_turns']} across {stats.get('train_sessions', '?')} sessions",
+        f"- Eval turns: {stats['eval_turns']} across {stats.get('eval_sessions', '?')} sessions",
+        f"- Fixed held-out validation pairs: {stats.get('val_pairs', 0)}",
         f"- Gate skipped: {stats['skipped']} (parse errors: {stats.get('judge_parse_errors', 0)})",
         f"- Sample ranked: {stats['ranked']}",
         f"- Grounded fallback: {stats['grounded_fallback']}",
@@ -194,14 +335,42 @@ def _write_markdown_report(path: Path, stats: dict, eval_rows: list[dict]) -> No
         f"- Avg LoRA update latency: {stats.get('update_latency_s_avg', 0.0)}s",
         f"- Eval hunches changed vs. base: {stats.get('eval_changed_hunches', 0)}/{stats['eval_turns']}",
         f"- Unique trained eval hunches: {stats.get('eval_unique_trained_hunches', 0)}/{stats['eval_turns']}",
-        "",
-        "## Held-Out Side-by-Side (Untrained Base vs. Trained Sidecar)",
+        f"- Silence (NONE) count: base={stats.get('eval_base_none', 0)}, trained={stats.get('eval_trained_none', 0)}",
         "",
     ]
-    for idx, row in enumerate(eval_rows, start=1):
+
+    if val_curve:
         lines.extend(
             [
-                f"### {idx}. `{row['session_id']}` turn {row['turn_index']}",
+                "## Fixed Held-Out Validation Curve",
+                "",
+                "| Update | Turn | Loss | DPO | NLL | Margin | Accuracy |",
+                "|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for pt in val_curve:
+            lines.append(
+                f"| {pt['update']} | {pt['turn']} | {pt['loss']:.3f} | "
+                f"{pt['dpo_loss']:.3f} | {pt['nll_loss']:.2f} | "
+                f"{pt['margin']:+.3f} | {pt['accuracy']:.2f} |"
+            )
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Held-Out Side-by-Side (Untrained Base vs. Trained Sidecar)",
+            "",
+        ]
+    )
+    for idx, row in enumerate(eval_rows, start=1):
+        ctx_tag = (
+            "turn 0 — empty context"
+            if row.get("ctx_chars", 0) == 0
+            else f"turn {row['turn_index']} — ctx: {row['ctx_chars']} chars"
+        )
+        lines.extend(
+            [
+                f"### {idx}. `{row['session_id']}` ({ctx_tag})",
                 f"**Query:** {row['query']}",
                 "",
                 "**Untrained base:**",

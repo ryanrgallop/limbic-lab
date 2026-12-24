@@ -15,6 +15,7 @@ from limbic_lab.train import (
     LoRAConfig,
     TrainConfig,
     dpo_micro_update,
+    evaluate_preference_pairs,
     load_or_attach_lora,
     lora_disabled,
     save_lora_adapter,
@@ -29,7 +30,8 @@ class SidecarModel:
         lora_cfg: LoRAConfig | None = None,
         train_cfg: TrainConfig | None = None,
         prompt_mode: Literal["instruct", "base"] = "instruct",
-        max_context_turns: int = 6,
+        max_context_turns: int = 2,
+        max_context_chars: int = 1200,
     ) -> None:
         self.model_id = model_id
         self.adapter_dir = adapter_dir
@@ -37,6 +39,7 @@ class SidecarModel:
         self.train_cfg = train_cfg or TrainConfig()
         self.prompt_mode = prompt_mode
         self.max_context_turns = max_context_turns
+        self.max_context_chars = max_context_chars
         self._lock = threading.Lock()
 
         self.model, self.tokenizer = mlx_lm.load(model_id)
@@ -51,6 +54,7 @@ class SidecarModel:
             tokenizer=self.tokenizer,
             mode=self.prompt_mode,
             max_context_turns=self.max_context_turns,
+            max_context_chars=self.max_context_chars,
         )
 
     def generate_hunch(
@@ -122,6 +126,15 @@ class SidecarModel:
             if self.adapter_dir is not None:
                 save_lora_adapter(self.model, self.adapter_dir, self.lora_cfg)
         return metrics
+
+    def evaluate_pairs(self, pairs: list[PreferencePair]) -> dict[str, float]:
+        with self._lock:
+            return evaluate_preference_pairs(
+                model=self.model,
+                tokenizer=self.tokenizer,
+                pairs=pairs,
+                cfg=self.train_cfg,
+            )
 
 
 def _clean_hunch(raw: str, mode: Literal["instruct", "base"]) -> str:

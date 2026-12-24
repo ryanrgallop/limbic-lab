@@ -5,58 +5,82 @@ from typing import Literal
 from limbic_lab.schema import ContextTurn, TurnEpisode
 
 SIDECAR_SYSTEM_PROMPT = (
-    "You are an associative memory sidecar running before a main assistant answers. "
-    "Given recent conversation context and the user's new message, emit a short, "
-    "unverified associative hunch: 1 to 3 concise bullet lines pointing out likely "
-    "context, recurring habits, past pitfalls, or where to check first. "
-    "Do not answer the user's request directly, do not greet the user, and keep it brief."
+    "You are a bare associative memory sidecar firing before a main assistant responds. "
+    "The main assistant ALREADY sees the user's message and recent conversation, so NEVER restate, "
+    "paraphrase, or summarize what is already written in the prompt or recent turns. "
+    "Your ONLY job is to surface unstated cross-session memory from past experience: "
+    "known user habits or preferences, existing tools/infrastructure the user already runs, "
+    "recurring pitfalls, or a non-obvious place to check first. "
+    "If nothing genuinely unstated comes to mind, output exactly: NONE\n"
+    "Otherwise emit 1 or 2 terse plain lines (no greeting, no filler, no answering the request)."
 )
 
 BASE_FEW_SHOT_PREFIX = (
-    "Task: Before answering a user's message, surface a brief associative hunch "
-    "(1 to 3 short bullet lines) noting likely context, habits, or pitfalls to check.\n\n"
-    "Recent context:\n"
-    "User: Did the nightly job run?\n"
-    "Assistant: Checking logs now.\n"
-    "New user message: Why is the report empty?\n"
+    "Task: Surface only unstated cross-session memory (habits, existing setup, recurring pitfalls) "
+    "that is NOT already in the prompt. Never summarize the prompt. If nothing unstated applies, output NONE.\n\n"
+    "Recent context:\n(new session)\n"
+    "New user message: Can you install a local transcription tool for this video editor?\n"
     "Hunch:\n"
-    "- Check whether the upstream export arrived late before blaming the parser.\n"
-    "- User prefers seeing the raw counts and timestamps rather than a guess.\n\n"
+    "- User already runs local ASR/transcription models on this machine; avoid pushing a duplicate Whisper setup.\n\n"
+    "Recent context:\n(new session)\n"
+    "New user message: What is 17 * 24?\n"
+    "Hunch:\n"
+    "NONE\n\n"
 )
 
 JUDGE_SYSTEM_PROMPT = (
     "You are a stateless, strictly objective training-data gate for an associative memory sidecar.\n"
     "You have no prior relationship with the main assistant and no incentive to defend it.\n\n"
     "You will receive:\n"
-    "1. The conversation cue (recent turns + user query Q).\n"
+    "1. The conversation cue (short recent context + user query Q).\n"
     "2. The live hunch S_live the sidecar emitted before the main assistant answered.\n"
     "3. Alternative candidate hunches S_2..S_k sampled by the sidecar for the same cue.\n"
-    "4. What actually happened afterward: the assistant's reply A, any tool outcomes, and the user's follow-up reply R.\n\n"
-    "Your job is to decide whether this turn contains a CLEAR, LEARNABLE signal for the sidecar.\n\n"
-    "Rules:\n"
-    "- Return action='skip' for routine chatter, ambiguous replies, or turns where no clear hit, miss, "
-    "correction, preference, or reusable associative fact emerged.\n"
-    "- Return action='ranked' if there is a clear signal AND one of the provided candidates (S_live or S_2..S_k) "
-    "meaningfully aligns with what turned out to be true or useful while another candidate missed or misled. "
-    "Copy the exact winning candidate into 'chosen' and the worst/misleading candidate into 'rejected'.\n"
-    "- Return action='grounded_fallback' ONLY if there is a clear verified miss or explicit user correction "
-    "AND NONE of the candidates covered the verified fact or preference. Write a concise 1 to 3 bullet hunch "
-    "strictly grounded in the verified outcome (no mind-reading or unlearnable future specifics) into 'chosen', "
-    "and put the failed live hunch S_live into 'rejected'.\n\n"
+    "4. What actually happened afterward: the assistant's reply A, tool outcomes, and the user's follow-up reply R.\n\n"
+    "CRITICAL ANTI-SUMMARY RULE:\n"
+    "- The main assistant ALREADY sees Q and the recent context. Any candidate that merely summarizes, "
+    "restates, or paraphrases Q or the recent context is USELESS filler and must NEVER be 'chosen'.\n"
+    "- Valid hunches must contain UNSTATED cross-session knowledge: a durable user preference/aversion, "
+    "an existing tool/setup/environment fact, a recurring pitfall, or a non-obvious check that was NOT "
+    "already stated in the cue.\n\n"
+    "Decision rules:\n"
+    "- Return action='skip' for routine turns, ambiguous replies, or turns where no clear unstated "
+    "cross-session fact, preference, or pitfall was revealed by (tool outcomes + R). Most turns (~60-80%) "
+    "should be skipped.\n"
+    "- Return action='ranked' ONLY if a clear unstated cross-session signal emerged AND one of the candidates "
+    "(S_live or S_2..S_k) genuinely surfaced that unstated prior (NOT a summary) while another candidate "
+    "missed, summarized, or misled. Copy exact candidate strings into 'chosen' and 'rejected'.\n"
+    "- Return action='grounded_fallback' ONLY if (tool outcomes + R) revealed a clear, reusable, unstated "
+    "cross-session fact, setup constraint, or user preference AND NONE of the candidates surfaced it. "
+    "Write 1 or 2 terse lines strictly grounded in that verified unstated takeaway (never restating Q, "
+    "never leaking unlearnable one-off future details) into 'chosen', and put the failed S_live into 'rejected'.\n\n"
     "Respond with a single JSON object matching this exact schema:\n"
     '{"action": "skip" | "ranked" | "grounded_fallback", "chosen": "...", "rejected": "...", "reason": "..."}'
 )
 
 
-def render_context(context_turns: list[ContextTurn], max_turns: int = 6) -> str:
-    if not context_turns:
+def _trim_text(text: str, max_chars: int) -> str:
+    clean = text.strip()
+    if max_chars <= 0 or len(clean) <= max_chars:
+        return clean
+    return clean[: max_chars - 3].rstrip() + "..."
+
+
+def render_context(
+    context_turns: list[ContextTurn],
+    max_turns: int = 2,
+    max_chars: int = 1200,
+) -> str:
+    if not context_turns or max_turns == 0:
         return "(new session)"
     window = context_turns[-max_turns:] if max_turns > 0 else context_turns
+    per_turn_cap = max(120, max_chars // max(len(window), 1)) if max_chars > 0 else 0
     lines: list[str] = []
     for turn in window:
         label = "User" if turn.role == "user" else "Assistant"
-        lines.append(f"{label}: {turn.content.strip()}")
-    return "\n".join(lines)
+        body = _trim_text(turn.content, per_turn_cap) if per_turn_cap else turn.content.strip()
+        lines.append(f"{label}: {body}")
+    rendered = "\n".join(lines)
+    return _trim_text(rendered, max_chars) if max_chars > 0 else rendered
 
 
 def format_sidecar_prompt(
@@ -64,13 +88,18 @@ def format_sidecar_prompt(
     query: str,
     tokenizer=None,
     mode: Literal["instruct", "base"] = "instruct",
-    max_context_turns: int = 6,
+    max_context_turns: int = 2,
+    max_context_chars: int = 1200,
 ) -> str:
-    ctx_block = render_context(context_turns, max_turns=max_context_turns)
+    ctx_block = render_context(
+        context_turns,
+        max_turns=max_context_turns,
+        max_chars=max_context_chars,
+    )
     user_payload = (
         f"Recent context:\n{ctx_block}\n\n"
         f"New user message:\n{query.strip()}\n\n"
-        "Hunch:"
+        "Hunch (unstated cross-session memory only, or NONE):"
     )
     if mode == "base":
         return BASE_FEW_SHOT_PREFIX + user_payload + "\n"
@@ -107,9 +136,14 @@ def build_judge_messages(
     episode: TurnEpisode,
     live_hunch: str,
     candidate_hunches: list[str],
-    max_context_turns: int = 6,
+    max_context_turns: int = 2,
+    max_context_chars: int = 1200,
 ) -> list[dict[str, str]]:
-    ctx_block = render_context(episode.context_turns, max_turns=max_context_turns)
+    ctx_block = render_context(
+        episode.context_turns,
+        max_turns=max_context_turns,
+        max_chars=max_context_chars,
+    )
     candidates_block = [f"[S_live]\n{live_hunch.strip()}"]
     for idx, cand in enumerate(candidate_hunches, start=2):
         candidates_block.append(f"[S_{idx}]\n{cand.strip()}")
