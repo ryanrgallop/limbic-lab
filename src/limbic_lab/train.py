@@ -10,7 +10,7 @@ from typing import Iterator
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_map
 from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
 from mlx_lm.tuner.utils import linear_to_lora_layers, load_adapters
 
@@ -29,10 +29,10 @@ class LoRAConfig:
 
 @dataclass
 class TrainConfig:
-    learning_rate: float = 2e-5
-    beta: float = 0.1
+    learning_rate: float = 5e-6
+    beta: float = 2.0
     nll_weight: float = 0.2
-    steps_per_update: int = 2
+    steps_per_update: int = 1
     batch_size: int = 4
     replay_ratio: float = 0.75
     grad_clip_norm: float = 1.0
@@ -99,7 +99,7 @@ def completion_logprob(
     prompt_ids: list[int],
     completion_ids: list[int],
 ) -> tuple[mx.array, mx.array]:
-    """Returns (sum_logprob, mean_nll) strictly over completion tokens."""
+    """Returns length-normalized (mean_logprob, mean_nll) strictly over completion tokens."""
     if not completion_ids:
         zero = mx.array(0.0, dtype=mx.float32)
         return zero, zero
@@ -116,9 +116,8 @@ def completion_logprob(
 
     log_probs = comp_logits - mx.logsumexp(comp_logits, axis=-1, keepdims=True)
     chosen_lp = mx.take_along_axis(log_probs, comp_targets[:, None], axis=-1).squeeze(-1)
-    sum_lp = mx.sum(chosen_lp)
-    mean_nll = -mx.mean(chosen_lp)
-    return sum_lp, mean_nll
+    mean_lp = mx.mean(chosen_lp)
+    return mean_lp, -mean_lp
 
 
 def _clip_grads(grads: dict, max_norm: float) -> dict:
@@ -130,15 +129,7 @@ def _clip_grads(grads: dict, max_norm: float) -> dict:
     total_norm_sq = sum(mx.sum(g.astype(mx.float32) ** 2) for g in leaves)
     total_norm = mx.sqrt(total_norm_sq)
     scale = mx.minimum(mx.array(1.0, dtype=mx.float32), max_norm / (total_norm + 1e-6))
-
-    def _scale(node):
-        if isinstance(node, dict):
-            return {k: _scale(v) for k, v in node.items()}
-        if isinstance(node, list):
-            return [_scale(v) for v in node]
-        return node * scale.astype(node.dtype)
-
-    return _scale(grads)
+    return tree_map(lambda g: g * scale.astype(g.dtype), grads)
 
 
 def _encode_pair(tokenizer, pair: PreferencePair) -> tuple[list[int], list[int], list[int]]:
@@ -189,48 +180,86 @@ def dpo_micro_update(
 
     encoded = [_encode_pair(tokenizer, p) for p in batch]
 
-    ref_scores: list[tuple[mx.array, mx.array]] = []
+    ref_scores: list[tuple[float, float]] = []
     with lora_disabled(model):
         for prompt_ids, chosen_ids, rejected_ids in encoded:
             ref_c, _ = completion_logprob(model, prompt_ids, chosen_ids)
             ref_r, _ = completion_logprob(model, prompt_ids, rejected_ids)
-            ref_scores.append((mx.stop_gradient(ref_c), mx.stop_gradient(ref_r)))
-    mx.eval(*[x for pair in ref_scores for x in pair])
+            mx.eval(ref_c, ref_r)
+            ref_scores.append((float(ref_c.item()), float(ref_r.item())))
+    mx.clear_cache()
 
-    def loss_fn(m: nn.Module):
-        total_dpo = mx.array(0.0, dtype=mx.float32)
-        total_nll = mx.array(0.0, dtype=mx.float32)
-        total_margin = mx.array(0.0, dtype=mx.float32)
-        for (prompt_ids, chosen_ids, rejected_ids), (ref_c, ref_r) in zip(encoded, ref_scores):
-            pol_c, nll_c = completion_logprob(m, prompt_ids, chosen_ids)
-            pol_r, _ = completion_logprob(m, prompt_ids, rejected_ids)
-            margin = (pol_c - ref_c) - (pol_r - ref_r)
-            dpo = -nn.log_sigmoid(cfg.beta * margin)
-            total_dpo = total_dpo + dpo
-            total_nll = total_nll + nll_c
-            total_margin = total_margin + margin
+    # Exact chain-rule decomposition of DPO + NLL into 1-sequence backward passes so peak Metal RAM
+    # stays O(1 sequence) regardless of batch size or prompt length.
+    def _chosen_obj(m: nn.Module, p_ids: list[int], c_ids: list[int], coeff: float) -> mx.array:
+        mean_lp, _ = completion_logprob(m, p_ids, c_ids)
+        return coeff * mean_lp
 
-        n = float(len(encoded))
-        mean_dpo = total_dpo / n
-        mean_nll = total_nll / n
-        mean_margin = total_margin / n
-        total = mean_dpo + cfg.nll_weight * mean_nll
-        return total, (mean_dpo, mean_nll, mean_margin)
+    def _rejected_obj(m: nn.Module, p_ids: list[int], r_ids: list[int], coeff: float) -> mx.array:
+        mean_lp, _ = completion_logprob(m, p_ids, r_ids)
+        return coeff * mean_lp
 
-    value_and_grad = nn.value_and_grad(model, loss_fn)
+    chosen_vg = nn.value_and_grad(model, _chosen_obj)
+    rejected_vg = nn.value_and_grad(model, _rejected_obj)
+
+    inv_n = 1.0 / float(len(encoded))
     last_metrics = {"loss": 0.0, "dpo_loss": 0.0, "nll_loss": 0.0, "margin": 0.0}
+
     model.train()
     for _ in range(cfg.steps_per_update):
-        (loss, (dpo_l, nll_l, margin)), grads = value_and_grad(model)
-        grads = _clip_grads(grads, cfg.grad_clip_norm)
-        optimizer.update(model, grads)
-        mx.eval(model.parameters(), optimizer.state, loss, dpo_l, nll_l, margin)
+        acc_grads = None
+        sum_dpo = 0.0
+        sum_nll = 0.0
+        sum_margin = 0.0
+
+        for (prompt_ids, chosen_ids, rejected_ids), (ref_c, ref_r) in zip(encoded, ref_scores):
+            pol_c_arr, nll_c_arr = completion_logprob(model, prompt_ids, chosen_ids)
+            pol_r_arr, _ = completion_logprob(model, prompt_ids, rejected_ids)
+            mx.eval(pol_c_arr, nll_c_arr, pol_r_arr)
+
+            pol_c = float(pol_c_arr.item())
+            pol_r = float(pol_r_arr.item())
+            nll_c = float(nll_c_arr.item())
+            margin = (pol_c - ref_c) - (pol_r - ref_r)
+            beta_m = mx.array(cfg.beta * margin, dtype=mx.float32)
+            dpo_loss = float((-nn.log_sigmoid(beta_m)).item())
+            dpo_weight = float((cfg.beta * mx.sigmoid(-beta_m)).item())
+
+            sum_dpo += dpo_loss
+            sum_nll += nll_c
+            sum_margin += margin
+
+            chosen_coeff = (-dpo_weight - cfg.nll_weight) * inv_n
+            rejected_coeff = (+dpo_weight) * inv_n
+
+            _, g_c = chosen_vg(model, prompt_ids, chosen_ids, chosen_coeff)
+            mx.eval(g_c)
+            acc_grads = g_c if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, g_c)
+            mx.eval(acc_grads)
+            mx.clear_cache()
+
+            _, g_r = rejected_vg(model, prompt_ids, rejected_ids, rejected_coeff)
+            mx.eval(g_r)
+            acc_grads = tree_map(lambda a, b: a + b, acc_grads, g_r)
+            mx.eval(acc_grads)
+            mx.clear_cache()
+
+        assert acc_grads is not None
+        acc_grads = _clip_grads(acc_grads, cfg.grad_clip_norm)
+        optimizer.update(model, acc_grads)
+        mx.eval(model.parameters(), optimizer.state)
+        mx.clear_cache()
+
+        mean_dpo = sum_dpo * inv_n
+        mean_nll = sum_nll * inv_n
+        mean_margin = sum_margin * inv_n
         last_metrics = {
-            "loss": float(loss.item()),
-            "dpo_loss": float(dpo_l.item()),
-            "nll_loss": float(nll_l.item()),
-            "margin": float(margin.item()),
+            "loss": mean_dpo + cfg.nll_weight * mean_nll,
+            "dpo_loss": mean_dpo,
+            "nll_loss": mean_nll,
+            "margin": mean_margin,
         }
+
     model.eval()
     return last_metrics
 

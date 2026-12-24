@@ -4,6 +4,7 @@ import threading
 from pathlib import Path
 from typing import Literal
 
+import mlx.core as mx
 import mlx.optimizers as optim
 import mlx_lm
 from mlx_lm.sample_utils import make_sampler
@@ -81,6 +82,7 @@ class SidecarModel:
                     sampler=sampler,
                     verbose=False,
                 )
+            mx.clear_cache()
         return _clean_hunch(text, self.prompt_mode)
 
     def sample_candidates(

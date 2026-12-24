@@ -162,7 +162,7 @@ def test_dpo_micro_update_and_lora_toggle(tmp_path: Path) -> None:
     mx.eval(ref_before)
 
     opt = optim.AdamW(learning_rate=5e-2)
-    cfg = TrainConfig(learning_rate=5e-2, beta=0.5, nll_weight=0.2, steps_per_update=6)
+    cfg = TrainConfig(learning_rate=5e-2, beta=2.0, nll_weight=0.2, steps_per_update=6)
     m1 = dpo_micro_update(model, tok, [pair], opt, cfg)
     m2 = dpo_micro_update(model, tok, [pair], opt, cfg)
 
@@ -177,6 +177,71 @@ def test_dpo_micro_update_and_lora_toggle(tmp_path: Path) -> None:
     save_lora_adapter(model, tmp_path / "adapter", LoRAConfig(num_layers=1, rank=4, scale=8.0))
     assert (tmp_path / "adapter" / "adapters.safetensors").exists()
     assert (tmp_path / "adapter" / "adapter_config.json").exists()
+
+
+def test_split_dpo_matches_joint_autograd() -> None:
+    mx.random.seed(7)
+    m_split = _ToyLM()
+    m_joint = _ToyLM()
+    m_joint.update(m_split.parameters())
+    for m in (m_split, m_joint):
+        m.freeze()
+        m.proj.unfreeze(keys=["lora_a", "lora_b"])
+        # Non-zero lora_b so gradients flow through both lora_a and lora_b on step 1.
+        m.proj.lora_b = mx.ones_like(m.proj.lora_b) * 0.05
+    mx.eval(m_split.parameters(), m_joint.parameters())
+
+    tok = _ToyTokenizer()
+    pairs = [
+        PreferencePair("p1", "s", 0, "", "where keys", "in jacket", "in kitchen", "ranked"),
+        PreferencePair("p2", "s", 1, "", "check logs", "read stderr", "guess cause", "grounded_fallback"),
+    ]
+    beta = 2.0
+    nll_w = 0.2
+    lr = 1e-2
+
+    dpo_micro_update(
+        m_split,
+        tok,
+        pairs,
+        optim.SGD(learning_rate=lr),
+        TrainConfig(learning_rate=lr, beta=beta, nll_weight=nll_w, steps_per_update=1, grad_clip_norm=0.0),
+    )
+
+    encoded = [
+        (
+            tok.encode(p.prompt),
+            tok.encode(p.chosen, add_special_tokens=False) + [tok.eos_token_id],
+            tok.encode(p.rejected, add_special_tokens=False) + [tok.eos_token_id],
+        )
+        for p in pairs
+    ]
+    refs = []
+    with lora_disabled(m_joint):
+        for p_ids, c_ids, r_ids in encoded:
+            rc, _ = completion_logprob(m_joint, p_ids, c_ids)
+            rr, _ = completion_logprob(m_joint, p_ids, r_ids)
+            mx.eval(rc, rr)
+            refs.append((mx.stop_gradient(rc), mx.stop_gradient(rr)))
+
+    def joint_loss(model: nn.Module) -> mx.array:
+        tot = mx.array(0.0, dtype=mx.float32)
+        for (p_ids, c_ids, r_ids), (rc, rr) in zip(encoded, refs):
+            pc, nll_c = completion_logprob(model, p_ids, c_ids)
+            pr, _ = completion_logprob(model, p_ids, r_ids)
+            margin = (pc - rc) - (pr - rr)
+            tot = tot + (-nn.log_sigmoid(beta * margin)) + nll_w * nll_c
+        return tot / float(len(encoded))
+
+    _, joint_grads = nn.value_and_grad(m_joint, joint_loss)(m_joint)
+    opt_joint = optim.SGD(learning_rate=lr)
+    opt_joint.update(m_joint, joint_grads)
+    mx.eval(m_joint.parameters())
+
+    diff_a = float(mx.max(mx.abs(m_split.proj.lora_a - m_joint.proj.lora_a)).item())
+    diff_b = float(mx.max(mx.abs(m_split.proj.lora_b - m_joint.proj.lora_b)).item())
+    assert diff_a < 1e-5
+    assert diff_b < 1e-5
 
 
 def test_extract_omb_sqlite_and_merge(tmp_path: Path) -> None:
