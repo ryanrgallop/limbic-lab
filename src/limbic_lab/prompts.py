@@ -80,24 +80,25 @@ def format_sidecar_prompt(
             {"role": "system", "content": SIDECAR_SYSTEM_PROMPT},
             {"role": "user", "content": user_payload},
         ]
-        try:
-            return tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-        except Exception:
-            messages = [
-                {
-                    "role": "user",
-                    "content": f"{SIDECAR_SYSTEM_PROMPT}\n\n{user_payload}",
-                }
-            ]
-            return tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
+        for kwargs in (
+            {"tokenize": False, "add_generation_prompt": True, "enable_thinking": False},
+            {"tokenize": False, "add_generation_prompt": True},
+        ):
+            try:
+                return tokenizer.apply_chat_template(messages, **kwargs)
+            except Exception:
+                continue
+        messages = [
+            {
+                "role": "user",
+                "content": f"{SIDECAR_SYSTEM_PROMPT}\n\n{user_payload}",
+            }
+        ]
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
 
     return f"{SIDECAR_SYSTEM_PROMPT}\n\n{user_payload}\n"
 

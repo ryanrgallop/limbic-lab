@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,16 +34,25 @@ def run_offline_replay(
         "train_turns": len(train_episodes),
         "eval_turns": len(eval_episodes),
         "skipped": 0,
+        "judge_parse_errors": 0,
         "ranked": 0,
         "grounded_fallback": 0,
         "updates": 0,
+        "hunch_latency_s_avg": 0.0,
+        "update_latency_s_avg": 0.0,
+        "eval_changed_hunches": 0,
+        "eval_unique_trained_hunches": 0,
     }
+    hunch_latencies: list[float] = []
+    update_latencies: list[float] = []
     pending_new: list[PreferencePair] = []
 
     with events_path.open("w", encoding="utf-8") as log_fh:
         for idx, ep in enumerate(train_episodes):
             prompt = sidecar.format_prompt(ep.context_turns, ep.query)
+            t0 = time.perf_counter()
             live_hunch = sidecar.generate_hunch(prompt, max_tokens=max_hunch_tokens)
+            hunch_latencies.append(time.perf_counter() - t0)
             candidates = sidecar.sample_candidates(
                 prompt,
                 count=candidate_count,
@@ -69,6 +79,8 @@ def run_offline_replay(
 
             if verdict.action == "skip":
                 stats["skipped"] += 1
+                if verdict.reason == "judge_parse_error":
+                    stats["judge_parse_errors"] += 1
             else:
                 stats[verdict.action] += 1
                 pair = PreferencePair(
@@ -93,13 +105,22 @@ def run_offline_replay(
                         replay_ratio=sidecar.train_cfg.replay_ratio,
                         rng=rng,
                     )
+                    u0 = time.perf_counter()
                     metrics = sidecar.update_batch(batch)
+                    update_latencies.append(time.perf_counter() - u0)
                     stats["updates"] += 1
                     event["train_metrics"] = metrics
                     pending_new.clear()
 
             log_fh.write(json.dumps(event, ensure_ascii=False) + "\n")
             log_fh.flush()
+            if (idx + 1) % 5 == 0 or idx + 1 == len(train_episodes):
+                print(
+                    f"[train {idx + 1}/{len(train_episodes)}] "
+                    f"skip={stats['skipped']} rank={stats['ranked']} "
+                    f"fallback={stats['grounded_fallback']} updates={stats['updates']}",
+                    flush=True,
+                )
 
         if pending_new:
             batch = sample_replay_batch(
@@ -109,7 +130,9 @@ def run_offline_replay(
                 replay_ratio=sidecar.train_cfg.replay_ratio,
                 rng=rng,
             )
+            u0 = time.perf_counter()
             sidecar.update_batch(batch)
+            update_latencies.append(time.perf_counter() - u0)
             stats["updates"] += 1
 
     eval_rows: list[dict] = []
@@ -138,6 +161,17 @@ def run_offline_replay(
             }
         )
 
+    stats["hunch_latency_s_avg"] = (
+        round(sum(hunch_latencies) / len(hunch_latencies), 3) if hunch_latencies else 0.0
+    )
+    stats["update_latency_s_avg"] = (
+        round(sum(update_latencies) / len(update_latencies), 3) if update_latencies else 0.0
+    )
+    stats["eval_changed_hunches"] = sum(
+        1 for r in eval_rows if r["base_hunch"] != r["trained_hunch"]
+    )
+    stats["eval_unique_trained_hunches"] = len({r["trained_hunch"] for r in eval_rows if r["trained_hunch"]})
+
     (run_dir / "eval_comparison.json").write_text(
         json.dumps({"stats": stats, "eval": eval_rows}, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -152,10 +186,14 @@ def _write_markdown_report(path: Path, stats: dict, eval_rows: list[dict]) -> No
         "",
         f"- Train turns: {stats['train_turns']}",
         f"- Eval turns: {stats['eval_turns']}",
-        f"- Gate skipped: {stats['skipped']}",
+        f"- Gate skipped: {stats['skipped']} (parse errors: {stats.get('judge_parse_errors', 0)})",
         f"- Sample ranked: {stats['ranked']}",
         f"- Grounded fallback: {stats['grounded_fallback']}",
         f"- LoRA micro-updates: {stats['updates']}",
+        f"- Avg hunch latency: {stats.get('hunch_latency_s_avg', 0.0)}s",
+        f"- Avg LoRA update latency: {stats.get('update_latency_s_avg', 0.0)}s",
+        f"- Eval hunches changed vs. base: {stats.get('eval_changed_hunches', 0)}/{stats['eval_turns']}",
+        f"- Unique trained eval hunches: {stats.get('eval_unique_trained_hunches', 0)}/{stats['eval_turns']}",
         "",
         "## Held-Out Side-by-Side (Untrained Base vs. Trained Sidecar)",
         "",

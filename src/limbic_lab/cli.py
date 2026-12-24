@@ -86,7 +86,7 @@ def _cmd_replay(args: argparse.Namespace) -> None:
     data_dir = Path(args.data_dir).expanduser()
     train_eps, eval_eps = load_split(data_dir)
     if args.max_train_turns:
-        train_eps = train_eps[: args.max_train_turns]
+        train_eps = train_eps[-args.max_train_turns :]
     if args.max_eval_turns:
         eval_eps = eval_eps[: args.max_eval_turns]
 
