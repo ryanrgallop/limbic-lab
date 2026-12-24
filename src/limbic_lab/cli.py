@@ -11,6 +11,8 @@ import uvicorn
 from limbic_lab.extract import (
     extract_antigravity_sessions,
     extract_generic_jsonl,
+    extract_omb_sqlite_sessions,
+    merge_sessions_chronologically,
     split_sessions_chronologically,
     write_episodes_jsonl,
 )
@@ -23,29 +25,56 @@ from limbic_lab.train import LoRAConfig, TrainConfig
 
 
 def _cmd_extract(args: argparse.Namespace) -> None:
-    sessions = []
-    if args.source == "antigravity":
-        brain_dir = Path(args.transcript_dir).expanduser()
-        sessions = extract_antigravity_sessions(
-            brain_dir=brain_dir,
-            min_user_turns=args.min_user_turns,
-            max_sessions=args.max_sessions,
+    groups = []
+    per_source_max = args.max_sessions_per_source or None
+
+    if args.source == "antigravity" or args.antigravity_dir:
+        brain_dir = Path(args.antigravity_dir or args.transcript_dir).expanduser()
+        groups.append(
+            extract_antigravity_sessions(
+                brain_dir=brain_dir,
+                min_user_turns=args.min_user_turns,
+                max_sessions=per_source_max,
+            )
         )
-    elif args.source == "generic":
-        sessions = extract_generic_jsonl(
-            input_path=Path(args.input).expanduser(),
-            min_user_turns=args.min_user_turns,
-            max_sessions=args.max_sessions,
+    if args.source == "omb-sqlite" or args.omb_db:
+        db_path = Path(args.omb_db or args.input).expanduser()
+        groups.append(
+            extract_omb_sqlite_sessions(
+                db_path=db_path,
+                min_user_turns=args.min_user_turns,
+                max_sessions=per_source_max,
+            )
+        )
+    if args.source == "generic" or args.generic_input:
+        generic_path = Path(args.generic_input or args.input).expanduser()
+        groups.append(
+            extract_generic_jsonl(
+                input_path=generic_path,
+                min_user_turns=args.min_user_turns,
+                max_sessions=per_source_max,
+            )
         )
 
+    sessions = merge_sessions_chronologically(
+        *groups,
+        max_sessions=args.max_sessions or None,
+    )
     train_eps, eval_eps = split_sessions_chronologically(
         sessions, eval_fraction=args.eval_fraction
     )
     data_dir = Path(args.data_dir).expanduser()
     write_episodes_jsonl(train_eps, data_dir / "train_episodes.jsonl")
     write_episodes_jsonl(eval_eps, data_dir / "eval_episodes.jsonl")
+
+    by_source: dict[str, int] = {}
+    for sess in sessions:
+        src = sess[0].source if sess else "unknown"
+        by_source[src] = by_source.get(src, 0) + 1
+
     summary = {
         "sessions": len(sessions),
+        "sessions_by_source": by_source,
         "train_episodes": len(train_eps),
         "eval_episodes": len(eval_eps),
         "data_dir": str(data_dir),
@@ -171,11 +200,15 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ext = sub.add_parser("extract")
-    p_ext.add_argument("--source", choices=["antigravity", "generic"], required=True)
+    p_ext.add_argument("--source", choices=["antigravity", "omb-sqlite", "generic", "multi"], default="multi")
     p_ext.add_argument("--transcript-dir", default="~/.gemini/antigravity/brain")
+    p_ext.add_argument("--antigravity-dir", default="")
+    p_ext.add_argument("--omb-db", default="")
+    p_ext.add_argument("--generic-input", default="")
     p_ext.add_argument("--input", default="")
     p_ext.add_argument("--min-user-turns", type=int, default=2)
     p_ext.add_argument("--max-sessions", type=int, default=30)
+    p_ext.add_argument("--max-sessions-per-source", type=int, default=0)
     p_ext.add_argument("--eval-fraction", type=float, default=0.2)
     p_ext.add_argument("--data-dir", default=str(default_data_dir()))
     p_ext.set_defaults(func=_cmd_extract)

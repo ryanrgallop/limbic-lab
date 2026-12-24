@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 from limbic_lab.schema import ContextTurn, TurnEpisode
@@ -13,6 +15,33 @@ def clean_user_input(raw: str) -> str:
     match = _USER_REQUEST_RE.search(raw)
     text = match.group(1) if match else raw
     return text.strip()
+
+
+def _epoch_ms_to_iso(at_ms: int | float | None) -> str:
+    if at_ms is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(at_ms) / 1000.0, tz=timezone.utc).isoformat()
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _parse_iso_ts(raw: str) -> float:
+    if not raw:
+        return 0.0
+    try:
+        normalized = raw.replace("Z", "+00:00")
+        return datetime.fromisoformat(normalized).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _session_sort_key(episodes: list[TurnEpisode]) -> float:
+    for ep in episodes:
+        ts = _parse_iso_ts(ep.created_at)
+        if ts > 0:
+            return ts
+    return 0.0
 
 
 def _parse_antigravity_file(path: Path, session_id: str) -> list[TurnEpisode]:
@@ -101,6 +130,138 @@ def extract_antigravity_sessions(
         if len(episodes) >= min_user_turns:
             sessions.append(episodes)
 
+    sessions.sort(key=_session_sort_key)
+    if max_sessions is not None and max_sessions > 0:
+        sessions = sessions[-max_sessions:]
+    return sessions
+
+
+def _format_omb_activity(text: str | None, payload: dict) -> str:
+    tool = payload.get("tool")
+    if isinstance(tool, dict):
+        name = str(tool.get("name") or tool.get("tool") or "tool")
+        ok = tool.get("ok")
+        status = f"ok={ok}" if ok is not None else "activity"
+        detail = str(
+            tool.get("summary")
+            or tool.get("output")
+            or tool.get("error")
+            or text
+            or ""
+        ).strip()
+        return f"[{name} {status}] {detail}".strip()
+    return str(text or "").strip()
+
+
+def _extract_omb_user_text(text: str | None, payload: dict) -> str:
+    parts: list[str] = []
+    body = str(text or payload.get("text") or "").strip()
+    if body:
+        parts.append(body)
+    for att in payload.get("attachments") or []:
+        if isinstance(att, dict) and att.get("kind") == "audio":
+            transcript = str(att.get("text") or "").strip()
+            if transcript:
+                parts.append(transcript)
+    return "\n".join(parts).strip()
+
+
+def extract_omb_sqlite_sessions(
+    db_path: Path,
+    min_user_turns: int = 2,
+    max_sessions: int | None = None,
+) -> list[list[TurnEpisode]]:
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT thread_id, at, role, kind, text, json FROM messages ORDER BY thread_id, at ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    by_thread: dict[str, list[tuple]] = {}
+    for row in rows:
+        by_thread.setdefault(str(row[0]), []).append(row)
+
+    sessions: list[list[TurnEpisode]] = []
+    for thread_id, thread_rows in by_thread.items():
+        # Split threads on explicit "Start fresh" compaction dividers so context resets cleanly.
+        segments: list[list[dict]] = [[]]
+        current: dict | None = None
+
+        for _, at_ms, role, kind, text, raw_json in thread_rows:
+            try:
+                payload = json.loads(raw_json) if raw_json else {}
+            except json.JSONDecodeError:
+                payload = {}
+
+            if kind == "compaction" and isinstance(payload.get("compaction"), dict):
+                if payload["compaction"].get("fresh") is True:
+                    if current is not None:
+                        segments[-1].append(current)
+                        current = None
+                    if segments[-1]:
+                        segments.append([])
+                    continue
+
+            if role == "user" and kind == "text":
+                if payload.get("peerAsk") is not None or payload.get("unattended") is True:
+                    continue
+                user_text = _extract_omb_user_text(text, payload)
+                if not user_text:
+                    continue
+                if current is not None:
+                    segments[-1].append(current)
+                current = {
+                    "query": user_text,
+                    "created_at": _epoch_ms_to_iso(at_ms),
+                    "assistant_parts": [],
+                    "tool_outcomes": [],
+                }
+            elif current is not None:
+                if role == "bot" and kind == "text":
+                    body = str(text or payload.get("text") or "").strip()
+                    if body:
+                        current["assistant_parts"].append(body)
+                elif kind == "activity":
+                    act = _format_omb_activity(text, payload)
+                    if act:
+                        current["tool_outcomes"].append(act)
+
+        if current is not None:
+            segments[-1].append(current)
+
+        for seg_idx, buckets in enumerate(segments):
+            if len(buckets) < min_user_turns:
+                continue
+            seg_id = f"omb:{thread_id}" if len(segments) == 1 else f"omb:{thread_id}#{seg_idx}"
+            episodes: list[TurnEpisode] = []
+            history: list[ContextTurn] = []
+            for idx, bucket in enumerate(buckets):
+                assistant_reply = "\n\n".join(bucket["assistant_parts"]).strip()
+                followup = buckets[idx + 1]["query"] if idx + 1 < len(buckets) else ""
+                if assistant_reply or bucket["tool_outcomes"] or followup:
+                    episodes.append(
+                        TurnEpisode(
+                            session_id=seg_id,
+                            turn_index=idx,
+                            created_at=bucket["created_at"],
+                            source="omb",
+                            context_turns=list(history),
+                            query=bucket["query"],
+                            assistant_reply=assistant_reply,
+                            tool_outcomes=list(bucket["tool_outcomes"]),
+                            user_followup=followup,
+                        )
+                    )
+                history.append(ContextTurn(role="user", content=bucket["query"]))
+                if assistant_reply:
+                    history.append(ContextTurn(role="assistant", content=assistant_reply))
+            if len(episodes) >= min_user_turns:
+                sessions.append(episodes)
+
+    sessions.sort(key=_session_sort_key)
     if max_sessions is not None and max_sessions > 0:
         sessions = sessions[-max_sessions:]
     return sessions
@@ -170,9 +331,23 @@ def extract_generic_jsonl(
             if len(episodes) >= min_user_turns:
                 sessions.append(episodes)
 
+    sessions.sort(key=_session_sort_key)
     if max_sessions is not None and max_sessions > 0:
         sessions = sessions[-max_sessions:]
     return sessions
+
+
+def merge_sessions_chronologically(
+    *session_groups: list[list[TurnEpisode]],
+    max_sessions: int | None = None,
+) -> list[list[TurnEpisode]]:
+    combined: list[list[TurnEpisode]] = []
+    for group in session_groups:
+        combined.extend(group)
+    combined.sort(key=_session_sort_key)
+    if max_sessions is not None and max_sessions > 0:
+        combined = combined[-max_sessions:]
+    return combined
 
 
 def split_sessions_chronologically(

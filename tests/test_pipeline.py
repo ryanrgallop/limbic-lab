@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import sqlite3
 from pathlib import Path
 
 import mlx.core as mx
@@ -13,6 +14,8 @@ from limbic_lab.extract import (
     clean_user_input,
     extract_antigravity_sessions,
     extract_generic_jsonl,
+    extract_omb_sqlite_sessions,
+    merge_sessions_chronologically,
     split_sessions_chronologically,
 )
 from limbic_lab.judge import parse_judge_json
@@ -174,3 +177,68 @@ def test_dpo_micro_update_and_lora_toggle(tmp_path: Path) -> None:
     save_lora_adapter(model, tmp_path / "adapter", LoRAConfig(num_layers=1, rank=4, scale=8.0))
     assert (tmp_path / "adapter" / "adapters.safetensors").exists()
     assert (tmp_path / "adapter" / "adapter_config.json").exists()
+
+
+def test_extract_omb_sqlite_and_merge(tmp_path: Path) -> None:
+    db_path = tmp_path / "omb.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE messages (
+            thread_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            text TEXT,
+            json TEXT NOT NULL,
+            PRIMARY KEY (thread_id, id)
+        )
+        """
+    )
+    rows = [
+        ("t1", "m1", 1767225600000, "user", "text", "Where are my keys?", json.dumps({"text": "Where are my keys?"})),
+        ("t1", "m2", 1767225601000, "user", "text", "internal peer ask", json.dumps({"peerAsk": {"from": "bot"}})),
+        ("t1", "m3", 1767225602000, "bot", "activity", "", json.dumps({"tool": {"name": "search", "ok": True, "summary": "not in kitchen"}})),
+        ("t1", "m4", 1767225603000, "bot", "text", "Try the jacket.", json.dumps({"text": "Try the jacket."})),
+        ("t1", "m5", 1767225604000, "user", "text", "", json.dumps({"attachments": [{"kind": "audio", "text": "Found them in the jacket."}]})),
+        ("t1", "m6", 1767225605000, "bot", "text", "Great.", json.dumps({"text": "Great."})),
+        ("t1", "m7", 1767225700000, "bot", "compaction", "", json.dumps({"compaction": {"fresh": True}})),
+        ("t1", "m8", 1767225701000, "user", "text", "Fresh topic", json.dumps({"text": "Fresh topic"})),
+        ("t1", "m9", 1767225702000, "bot", "text", "Ready.", json.dumps({"text": "Ready."})),
+    ]
+    conn.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+
+    omb_sessions = extract_omb_sqlite_sessions(db_path, min_user_turns=2)
+    assert len(omb_sessions) == 1
+    assert len(omb_sessions[0]) == 2
+    ep0 = omb_sessions[0][0]
+    assert ep0.source == "omb"
+    assert ep0.query == "Where are my keys?"
+    assert ep0.tool_outcomes == ["[search ok=True] not in kitchen"]
+    assert ep0.user_followup == "Found them in the jacket."
+
+    generic_p = tmp_path / "g.jsonl"
+    generic_p.write_text(
+        json.dumps(
+            {
+                "session_id": "g1",
+                "source": "generic",
+                "created_at": "2025-12-31T00:00:00Z",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                    {"role": "user", "content": "bye"},
+                    {"role": "assistant", "content": "bye"},
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    generic_sessions = extract_generic_jsonl(generic_p, min_user_turns=2)
+    merged = merge_sessions_chronologically(omb_sessions, generic_sessions)
+    assert [s[0].source for s in merged] == ["generic", "omb"]
+

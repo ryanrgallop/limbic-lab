@@ -31,10 +31,14 @@ Install dependencies with `uv`:
 uv sync
 ```
 
-Extract chronological train/eval episodes from local transcripts into `~/.local/share/limbic-lab`:
+Extract chronological train/eval episodes from local transcripts into `~/.local/share/limbic-lab` (single source or merged chronologically across sources):
 
 ```bash
-uv run limbic-lab extract --source antigravity --transcript-dir /path/to/brain --max-sessions 30
+uv run limbic-lab extract \
+  --antigravity-dir /path/to/brain \
+  --omb-db /path/to/messages-snapshot.db \
+  --max-sessions-per-source 15 \
+  --max-sessions 30
 ```
 
 Or ingest generic JSONL chat logs (one session per line with `{"session_id": ..., "messages": [{"role": ..., "content": ...}]}`):
