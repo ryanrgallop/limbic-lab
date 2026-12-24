@@ -19,7 +19,7 @@ from limbic_lab.extract import (
     split_sessions_chronologically,
 )
 from limbic_lab.judge import parse_judge_json, sanitize_judge_text
-from limbic_lab.replay import select_diverse_turns
+from limbic_lab.replay import _should_accept_silence, select_diverse_turns
 from limbic_lab.schema import ContextTurn, PreferencePair, TurnEpisode
 from limbic_lab.train import (
     LoRAConfig,
@@ -124,8 +124,27 @@ def test_parse_judge_json_variants() -> None:
 
     v3 = parse_judge_json("not valid json")
     assert v3.action == "skip"
+    v4 = parse_judge_json('{"action": "silence", "chosen": "", "rejected": "fake IP 1.2.3.4", "reason": "confab"}')
+    assert v4.action == "silence"
+    assert v4.chosen == "NONE"
+    assert v4.rejected == "fake IP 1.2.3.4"
+    v5 = parse_judge_json('{"action": "silence", "chosen": "NONE", "rejected": "NONE"}')
+    assert v5.action == "skip"
     assert "<｜deepseek_image｜>" not in sanitize_judge_text("log: <｜deepseek_image｜> end")
     assert "<|image|>" not in sanitize_judge_text("tok <|image|>")
+
+
+def test_silence_ratio_cap() -> None:
+    pairs = [
+        PreferencePair("1", "s", 0, "", "p", "c", "r", "grounded_fallback"),
+        PreferencePair("2", "s", 1, "", "p", "c", "r", "grounded_fallback"),
+        PreferencePair("3", "s", 2, "", "p", "NONE", "r", "silence"),
+    ]
+    assert not _should_accept_silence(pairs, max_silence_ratio=0.3)
+    pairs.append(PreferencePair("4", "s", 3, "", "p", "c", "r", "ranked"))
+    pairs.append(PreferencePair("5", "s", 4, "", "p", "c", "r", "ranked"))
+    pairs.append(PreferencePair("6", "s", 5, "", "p", "c", "r", "ranked"))
+    assert _should_accept_silence(pairs, max_silence_ratio=0.3)
 
 
 def test_replay_batch_sampling() -> None:

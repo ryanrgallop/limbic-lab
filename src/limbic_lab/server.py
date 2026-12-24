@@ -63,6 +63,7 @@ def create_app(
         "hunch_calls": 0,
         "observe_queued": 0,
         "skipped": 0,
+        "silence": 0,
         "ranked": 0,
         "grounded_fallback": 0,
         "updates": 0,

@@ -87,6 +87,18 @@ def _build_fixed_val_pairs(
     return pairs
 
 
+def _should_accept_silence(
+    replay_pairs: list[PreferencePair],
+    max_silence_ratio: float,
+) -> bool:
+    if max_silence_ratio <= 0.0:
+        return False
+    if len(replay_pairs) < 3:
+        return True
+    existing_silence = sum(1 for p in replay_pairs if p.source == "silence")
+    return (existing_silence + 1) / (len(replay_pairs) + 1) <= max_silence_ratio
+
+
 def run_offline_replay(
     sidecar: SidecarModel,
     judge: OpenAIJudgeClient,
@@ -97,6 +109,7 @@ def run_offline_replay(
     max_hunch_tokens: int = 96,
     update_every: int = 2,
     val_every: int = 4,
+    max_silence_ratio: float = 0.3,
     seed: int = 42,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -136,6 +149,8 @@ def run_offline_replay(
         "val_pairs": len(val_pairs),
         "skipped": 0,
         "judge_parse_errors": 0,
+        "silence": 0,
+        "silence_capped": 0,
         "ranked": 0,
         "grounded_fallback": 0,
         "updates": 0,
@@ -210,6 +225,12 @@ def run_offline_replay(
                 stats["skipped"] += 1
                 if verdict.reason == "judge_parse_error":
                     stats["judge_parse_errors"] += 1
+            elif verdict.action == "silence" and not _should_accept_silence(
+                replay_buffer.pairs, max_silence_ratio
+            ):
+                stats["skipped"] += 1
+                stats["silence_capped"] += 1
+                event["action"] = "silence_capped"
             else:
                 stats[verdict.action] += 1
                 pair = PreferencePair(
@@ -234,8 +255,9 @@ def run_offline_replay(
             if (idx + 1) % 5 == 0 or idx + 1 == len(train_episodes):
                 print(
                     f"[train {idx + 1}/{len(train_episodes)}] "
-                    f"skip={stats['skipped']} rank={stats['ranked']} "
-                    f"fallback={stats['grounded_fallback']} updates={stats['updates']}",
+                    f"skip={stats['skipped']} silence={stats['silence']} "
+                    f"rank={stats['ranked']} fallback={stats['grounded_fallback']} "
+                    f"updates={stats['updates']}",
                     flush=True,
                 )
 
@@ -327,7 +349,8 @@ def _write_markdown_report(
         f"- Train turns: {stats['train_turns']} across {stats.get('train_sessions', '?')} sessions",
         f"- Eval turns: {stats['eval_turns']} across {stats.get('eval_sessions', '?')} sessions",
         f"- Fixed held-out validation pairs: {stats.get('val_pairs', 0)}",
-        f"- Gate skipped: {stats['skipped']} (parse errors: {stats.get('judge_parse_errors', 0)})",
+        f"- Gate skipped: {stats['skipped']} (parse errors: {stats.get('judge_parse_errors', 0)}, silence-capped: {stats.get('silence_capped', 0)})",
+        f"- Silence penalties (NONE): {stats.get('silence', 0)}",
         f"- Sample ranked: {stats['ranked']}",
         f"- Grounded fallback: {stats['grounded_fallback']}",
         f"- LoRA micro-updates: {stats['updates']}",

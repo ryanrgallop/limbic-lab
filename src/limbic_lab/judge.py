@@ -40,12 +40,17 @@ def parse_judge_json(raw: str) -> JudgeVerdict:
         )
 
     action = str(data.get("action", "skip")).strip().lower()
-    if action not in {"skip", "ranked", "grounded_fallback"}:
+    if action not in {"skip", "silence", "ranked", "grounded_fallback"}:
         action = "skip"
 
     chosen = str(data.get("chosen", "")).strip()
     rejected = str(data.get("rejected", "")).strip()
     reason = str(data.get("reason", "")).strip()
+
+    if action == "silence":
+        chosen = "NONE"
+        if rejected.strip().upper().rstrip(".") == "NONE":
+            return JudgeVerdict(action="skip", reason="already_none", raw_response=raw)
 
     if action != "skip" and (not chosen or not rejected or chosen == rejected):
         return JudgeVerdict(

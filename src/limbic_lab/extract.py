@@ -44,7 +44,11 @@ def _session_sort_key(episodes: list[TurnEpisode]) -> float:
     return 0.0
 
 
-def _parse_antigravity_file(path: Path, session_id: str) -> list[TurnEpisode]:
+def _parse_antigravity_file(
+    path: Path,
+    session_id: str,
+    drop_empty_assistant: bool = True,
+) -> list[TurnEpisode]:
     events: list[dict] = []
     with path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -93,7 +97,8 @@ def _parse_antigravity_file(path: Path, session_id: str) -> list[TurnEpisode]:
     for idx, bucket in enumerate(turn_buckets):
         assistant_reply = "\n\n".join(bucket["assistant_parts"]).strip()
         followup = turn_buckets[idx + 1]["query"] if idx + 1 < len(turn_buckets) else ""
-        if assistant_reply or bucket["tool_outcomes"] or followup:
+        keep = bool(assistant_reply) if drop_empty_assistant else bool(assistant_reply or bucket["tool_outcomes"] or followup)
+        if keep:
             episodes.append(
                 TurnEpisode(
                     session_id=session_id,
@@ -118,6 +123,7 @@ def extract_antigravity_sessions(
     brain_dir: Path,
     min_user_turns: int = 2,
     max_sessions: int | None = None,
+    drop_empty_assistant: bool = True,
 ) -> list[list[TurnEpisode]]:
     candidates = sorted(
         brain_dir.glob("*/.system_generated/logs/transcript.jsonl"),
@@ -126,7 +132,11 @@ def extract_antigravity_sessions(
     sessions: list[list[TurnEpisode]] = []
     for path in candidates:
         session_id = path.parent.parent.parent.name
-        episodes = _parse_antigravity_file(path, session_id=session_id)
+        episodes = _parse_antigravity_file(
+            path,
+            session_id=session_id,
+            drop_empty_assistant=drop_empty_assistant,
+        )
         if len(episodes) >= min_user_turns:
             sessions.append(episodes)
 
@@ -170,6 +180,7 @@ def extract_omb_sqlite_sessions(
     db_path: Path,
     min_user_turns: int = 2,
     max_sessions: int | None = None,
+    drop_empty_assistant: bool = True,
 ) -> list[list[TurnEpisode]]:
     uri = f"file:{db_path.resolve()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
@@ -241,7 +252,8 @@ def extract_omb_sqlite_sessions(
             for idx, bucket in enumerate(buckets):
                 assistant_reply = "\n\n".join(bucket["assistant_parts"]).strip()
                 followup = buckets[idx + 1]["query"] if idx + 1 < len(buckets) else ""
-                if assistant_reply or bucket["tool_outcomes"] or followup:
+                keep = bool(assistant_reply) if drop_empty_assistant else bool(assistant_reply or bucket["tool_outcomes"] or followup)
+                if keep:
                     episodes.append(
                         TurnEpisode(
                             session_id=seg_id,

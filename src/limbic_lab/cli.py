@@ -137,6 +137,7 @@ def _cmd_replay(args: argparse.Namespace) -> None:
         max_hunch_tokens=args.max_hunch_tokens,
         update_every=args.update_every,
         val_every=args.val_every,
+        max_silence_ratio=args.max_silence_ratio,
     )
     print(json.dumps({"run_dir": str(run_dir), **stats}, indent=2))
 
@@ -232,6 +233,7 @@ def main() -> None:
     p_rep.add_argument("--max-train-turns", type=int, default=0)
     p_rep.add_argument("--max-eval-turns", type=int, default=0)
     p_rep.add_argument("--val-every", type=int, default=4)
+    p_rep.add_argument("--max-silence-ratio", type=float, default=0.3)
     p_rep.set_defaults(func=_cmd_replay)
 
     p_srv = sub.add_parser("serve")

@@ -48,7 +48,7 @@ class TurnEpisode:
 
 @dataclass
 class JudgeVerdict:
-    action: Literal["skip", "ranked", "grounded_fallback"]
+    action: Literal["skip", "ranked", "grounded_fallback", "silence"]
     chosen: str = ""
     rejected: str = ""
     reason: str = ""
@@ -64,7 +64,7 @@ class PreferencePair:
     prompt: str
     chosen: str
     rejected: str
-    source: Literal["ranked", "grounded_fallback"]
+    source: Literal["ranked", "grounded_fallback", "silence"]
     reason: str = ""
 
     def to_dict(self) -> dict:
