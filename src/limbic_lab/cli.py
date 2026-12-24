@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+import uvicorn
+
+from limbic_lab.extract import (
+    extract_antigravity_sessions,
+    extract_generic_jsonl,
+    split_sessions_chronologically,
+    write_episodes_jsonl,
+)
+from limbic_lab.judge import OpenAIJudgeClient
+from limbic_lab.replay import load_split, run_offline_replay
+from limbic_lab.schema import default_data_dir
+from limbic_lab.server import create_app
+from limbic_lab.sidecar import SidecarModel
+from limbic_lab.train import LoRAConfig, TrainConfig
+
+
+def _cmd_extract(args: argparse.Namespace) -> None:
+    sessions = []
+    if args.source == "antigravity":
+        brain_dir = Path(args.transcript_dir).expanduser()
+        sessions = extract_antigravity_sessions(
+            brain_dir=brain_dir,
+            min_user_turns=args.min_user_turns,
+            max_sessions=args.max_sessions,
+        )
+    elif args.source == "generic":
+        sessions = extract_generic_jsonl(
+            input_path=Path(args.input).expanduser(),
+            min_user_turns=args.min_user_turns,
+            max_sessions=args.max_sessions,
+        )
+
+    train_eps, eval_eps = split_sessions_chronologically(
+        sessions, eval_fraction=args.eval_fraction
+    )
+    data_dir = Path(args.data_dir).expanduser()
+    write_episodes_jsonl(train_eps, data_dir / "train_episodes.jsonl")
+    write_episodes_jsonl(eval_eps, data_dir / "eval_episodes.jsonl")
+    summary = {
+        "sessions": len(sessions),
+        "train_episodes": len(train_eps),
+        "eval_episodes": len(eval_eps),
+        "data_dir": str(data_dir),
+    }
+    print(json.dumps(summary, indent=2))
+
+
+def _cmd_replay(args: argparse.Namespace) -> None:
+    data_dir = Path(args.data_dir).expanduser()
+    train_eps, eval_eps = load_split(data_dir)
+    if args.max_train_turns:
+        train_eps = train_eps[: args.max_train_turns]
+    if args.max_eval_turns:
+        eval_eps = eval_eps[: args.max_eval_turns]
+
+    run_id = args.run_id or datetime.now(timezone.utc).strftime("run-%Y%m%d-%H%M%S")
+    run_dir = data_dir / "runs" / run_id
+    adapter_dir = run_dir / "adapter"
+
+    sidecar = SidecarModel(
+        model_id=args.model,
+        adapter_dir=adapter_dir,
+        lora_cfg=LoRAConfig(
+            num_layers=args.lora_layers,
+            rank=args.lora_rank,
+            scale=args.lora_scale,
+        ),
+        train_cfg=TrainConfig(
+            learning_rate=args.lr,
+            beta=args.beta,
+            nll_weight=args.nll_weight,
+            steps_per_update=args.steps_per_update,
+            batch_size=args.batch_size,
+            replay_ratio=args.replay_ratio,
+        ),
+        prompt_mode=args.prompt_mode,
+        max_context_turns=args.max_context_turns,
+    )
+    judge = OpenAIJudgeClient(
+        base_url=args.judge_url,
+        model=args.judge_model,
+        api_key=args.judge_api_key,
+    )
+    stats = run_offline_replay(
+        sidecar=sidecar,
+        judge=judge,
+        train_episodes=train_eps,
+        eval_episodes=eval_eps,
+        run_dir=run_dir,
+        candidate_count=args.candidates,
+        max_hunch_tokens=args.max_hunch_tokens,
+        update_every=args.update_every,
+    )
+    print(json.dumps({"run_dir": str(run_dir), **stats}, indent=2))
+
+
+def _cmd_serve(args: argparse.Namespace) -> None:
+    data_dir = Path(args.data_dir).expanduser()
+    adapter_dir = Path(args.adapter_dir).expanduser() if args.adapter_dir else data_dir / "live_adapter"
+    sidecar = SidecarModel(
+        model_id=args.model,
+        adapter_dir=adapter_dir,
+        lora_cfg=LoRAConfig(
+            num_layers=args.lora_layers,
+            rank=args.lora_rank,
+            scale=args.lora_scale,
+        ),
+        train_cfg=TrainConfig(
+            learning_rate=args.lr,
+            beta=args.beta,
+            nll_weight=args.nll_weight,
+            steps_per_update=args.steps_per_update,
+            batch_size=args.batch_size,
+            replay_ratio=args.replay_ratio,
+        ),
+        prompt_mode=args.prompt_mode,
+        max_context_turns=args.max_context_turns,
+    )
+    judge = (
+        OpenAIJudgeClient(
+            base_url=args.judge_url,
+            model=args.judge_model,
+            api_key=args.judge_api_key,
+        )
+        if args.judge_url and args.judge_model
+        else None
+    )
+    app = create_app(
+        sidecar=sidecar,
+        judge=judge,
+        data_dir=data_dir,
+        candidate_count=args.candidates,
+        max_hunch_tokens=args.max_hunch_tokens,
+        update_every=args.update_every,
+    )
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--prompt-mode", choices=["instruct", "base"], default="instruct")
+    parser.add_argument("--max-context-turns", type=int, default=6)
+    parser.add_argument("--max-hunch-tokens", type=int, default=96)
+    parser.add_argument("--candidates", type=int, default=3)
+    parser.add_argument("--lora-layers", type=int, default=16)
+    parser.add_argument("--lora-rank", type=int, default=8)
+    parser.add_argument("--lora-scale", type=float, default=16.0)
+    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--beta", type=float, default=0.1)
+    parser.add_argument("--nll-weight", type=float, default=0.2)
+    parser.add_argument("--steps-per-update", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--replay-ratio", type=float, default=0.75)
+    parser.add_argument("--update-every", type=int, default=2)
+    parser.add_argument("--judge-url", default=os.environ.get("LIMBIC_JUDGE_URL", ""))
+    parser.add_argument("--judge-model", default=os.environ.get("LIMBIC_JUDGE_MODEL", ""))
+    parser.add_argument("--judge-api-key", default=os.environ.get("LIMBIC_JUDGE_API_KEY", "not-needed"))
+    parser.add_argument("--data-dir", default=str(default_data_dir()))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="limbic-lab")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ext = sub.add_parser("extract")
+    p_ext.add_argument("--source", choices=["antigravity", "generic"], required=True)
+    p_ext.add_argument("--transcript-dir", default="~/.gemini/antigravity/brain")
+    p_ext.add_argument("--input", default="")
+    p_ext.add_argument("--min-user-turns", type=int, default=2)
+    p_ext.add_argument("--max-sessions", type=int, default=30)
+    p_ext.add_argument("--eval-fraction", type=float, default=0.2)
+    p_ext.add_argument("--data-dir", default=str(default_data_dir()))
+    p_ext.set_defaults(func=_cmd_extract)
+
+    p_rep = sub.add_parser("replay")
+    _add_model_args(p_rep)
+    p_rep.add_argument("--run-id", default="")
+    p_rep.add_argument("--max-train-turns", type=int, default=0)
+    p_rep.add_argument("--max-eval-turns", type=int, default=0)
+    p_rep.set_defaults(func=_cmd_replay)
+
+    p_srv = sub.add_parser("serve")
+    _add_model_args(p_srv)
+    p_srv.add_argument("--adapter-dir", default="")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8840)
+    p_srv.set_defaults(func=_cmd_serve)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

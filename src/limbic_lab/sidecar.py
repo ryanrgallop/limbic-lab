@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Literal
+
+import mlx.optimizers as optim
+import mlx_lm
+from mlx_lm.sample_utils import make_sampler
+
+from limbic_lab.prompts import format_sidecar_prompt
+from limbic_lab.schema import ContextTurn, PreferencePair
+from limbic_lab.train import (
+    LoRAConfig,
+    TrainConfig,
+    dpo_micro_update,
+    load_or_attach_lora,
+    lora_disabled,
+    save_lora_adapter,
+)
+
+
+class SidecarModel:
+    def __init__(
+        self,
+        model_id: str,
+        adapter_dir: Path | None = None,
+        lora_cfg: LoRAConfig | None = None,
+        train_cfg: TrainConfig | None = None,
+        prompt_mode: Literal["instruct", "base"] = "instruct",
+        max_context_turns: int = 6,
+    ) -> None:
+        self.model_id = model_id
+        self.adapter_dir = adapter_dir
+        self.lora_cfg = lora_cfg or LoRAConfig()
+        self.train_cfg = train_cfg or TrainConfig()
+        self.prompt_mode = prompt_mode
+        self.max_context_turns = max_context_turns
+        self._lock = threading.Lock()
+
+        self.model, self.tokenizer = mlx_lm.load(model_id)
+        load_or_attach_lora(self.model, adapter_dir, self.lora_cfg)
+        self.model.eval()
+        self.optimizer = optim.AdamW(learning_rate=self.train_cfg.learning_rate)
+
+    def format_prompt(self, context_turns: list[ContextTurn], query: str) -> str:
+        return format_sidecar_prompt(
+            context_turns=context_turns,
+            query=query,
+            tokenizer=self.tokenizer,
+            mode=self.prompt_mode,
+            max_context_turns=self.max_context_turns,
+        )
+
+    def generate_hunch(
+        self,
+        prompt: str,
+        max_tokens: int = 96,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+        use_base_only: bool = False,
+    ) -> str:
+        sampler = make_sampler(temp=temperature, top_p=top_p)
+        with self._lock:
+            if use_base_only:
+                with lora_disabled(self.model):
+                    text = mlx_lm.generate(
+                        self.model,
+                        self.tokenizer,
+                        prompt=prompt,
+                        max_tokens=max_tokens,
+                        sampler=sampler,
+                        verbose=False,
+                    )
+            else:
+                text = mlx_lm.generate(
+                    self.model,
+                    self.tokenizer,
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    sampler=sampler,
+                    verbose=False,
+                )
+        return _clean_hunch(text, self.prompt_mode)
+
+    def sample_candidates(
+        self,
+        prompt: str,
+        count: int = 3,
+        max_tokens: int = 96,
+        temperature: float = 0.85,
+        top_p: float = 0.95,
+    ) -> list[str]:
+        candidates: list[str] = []
+        seen: set[str] = set()
+        attempts = max(count * 2, count + 2)
+        for _ in range(attempts):
+            if len(candidates) >= count:
+                break
+            cand = self.generate_hunch(
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+            )
+            if cand and cand not in seen:
+                seen.add(cand)
+                candidates.append(cand)
+        return candidates
+
+    def update_batch(self, batch: list[PreferencePair]) -> dict[str, float]:
+        with self._lock:
+            metrics = dpo_micro_update(
+                model=self.model,
+                tokenizer=self.tokenizer,
+                batch=batch,
+                optimizer=self.optimizer,
+                cfg=self.train_cfg,
+            )
+            if self.adapter_dir is not None:
+                save_lora_adapter(self.model, self.adapter_dir, self.lora_cfg)
+        return metrics
+
+
+def _clean_hunch(raw: str, mode: Literal["instruct", "base"]) -> str:
+    text = raw.strip()
+    if mode == "base":
+        for stop_marker in ("\nRecent context:", "\nUser:", "\nNew user message:", "\n\n\n"):
+            idx = text.find(stop_marker)
+            if idx != -1:
+                text = text[:idx].strip()
+    return text
