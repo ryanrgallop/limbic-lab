@@ -10,6 +10,7 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx_lm.tuner.lora import LoRALinear
 
+from limbic_lab.consolidate import build_consolidation_batches, compute_recency_weights
 from limbic_lab.extract import (
     clean_user_input,
     extract_antigravity_sessions,
@@ -349,4 +350,37 @@ def test_extract_omb_sqlite_and_merge(tmp_path: Path) -> None:
     generic_sessions = extract_generic_jsonl(generic_p, min_user_turns=2)
     merged = merge_sessions_chronologically(omb_sessions, generic_sessions)
     assert [s[0].source for s in merged] == ["generic", "omb"]
+
+
+def test_consolidation_recency_and_silence_rebalancing() -> None:
+    w = compute_recency_weights(4, min_weight=1.0, max_weight=2.5)
+    assert w == [1.0, 1.5, 2.0, 2.5]
+
+    pairs = [
+        PreferencePair(f"c-{i}", "s", i, "", "p", "hunch", "NONE", "grounded_fallback")
+        for i in range(40)
+    ] + [
+        PreferencePair(f"s-{i}", "s", 40 + i, "", "p", "NONE", "bad", "silence")
+        for i in range(4)
+    ]
+    batches = build_consolidation_batches(
+        pairs,
+        batch_size=6,
+        silence_fraction=0.25,
+        recency_min=1.0,
+        recency_max=2.5,
+        steps_per_epoch=40,
+        rng=random.Random(123),
+    )
+    assert len(batches) == 40
+    assert all(len(b) == 6 for b in batches)
+    total_items = sum(len(b) for b in batches)
+    silence_items = sum(1 for b in batches for p in b if p.source == "silence")
+    frac = silence_items / total_items
+    assert 0.18 <= frac <= 0.35
+
+    # Newer half of content pairs should be sampled noticeably more often than older half.
+    old_hits = sum(1 for b in batches for p in b if p.pair_id.startswith("c-") and int(p.pair_id[2:]) < 20)
+    new_hits = sum(1 for b in batches for p in b if p.pair_id.startswith("c-") and int(p.pair_id[2:]) >= 20)
+    assert new_hits > old_hits
 

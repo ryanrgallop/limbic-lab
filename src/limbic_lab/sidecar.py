@@ -136,6 +136,37 @@ class SidecarModel:
                 cfg=self.train_cfg,
             )
 
+    def none_probability(self, prompt: str, use_base_only: bool = False) -> float:
+        prompt_ids = self.tokenizer.encode(prompt)
+        none_ids = self.tokenizer.encode("NONE", add_special_tokens=False)
+        if not none_ids:
+            return 0.0
+        full_ids = prompt_ids + none_ids
+        tokens = mx.array(full_ids, dtype=mx.int32)[None, :]
+
+        def _score() -> float:
+            logits = self.model(tokens[:, :-1])[0].astype(mx.float32)
+            targets = tokens[0, 1:]
+            start = max(len(prompt_ids) - 1, 0)
+            end = start + len(none_ids)
+            step_logits = logits[start:end]
+            step_targets = targets[start:end]
+            log_probs = step_logits - mx.logsumexp(step_logits, axis=-1, keepdims=True)
+            chosen_lp = mx.take_along_axis(log_probs, step_targets[:, None], axis=-1).squeeze(-1)
+            prob = mx.exp(mx.sum(chosen_lp))
+            mx.eval(prob)
+            return float(prob.item())
+
+        with self._lock:
+            self.model.eval()
+            if use_base_only:
+                with lora_disabled(self.model):
+                    p = _score()
+            else:
+                p = _score()
+            mx.clear_cache()
+        return p
+
 
 def _clean_hunch(raw: str, mode: Literal["instruct", "base"]) -> str:
     text = raw.strip()

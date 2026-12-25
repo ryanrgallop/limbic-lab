@@ -8,6 +8,7 @@ from pathlib import Path
 
 import uvicorn
 
+from limbic_lab.consolidate import run_sleep_consolidation
 from limbic_lab.extract import (
     extract_antigravity_sessions,
     extract_generic_jsonl,
@@ -142,6 +143,59 @@ def _cmd_replay(args: argparse.Namespace) -> None:
     print(json.dumps({"run_dir": str(run_dir), **stats}, indent=2))
 
 
+def _cmd_consolidate(args: argparse.Namespace) -> None:
+    data_dir = Path(args.data_dir).expanduser()
+    src_run_dir = Path(args.src_run_dir).expanduser()
+    out_dir = (
+        Path(args.out_dir).expanduser()
+        if args.out_dir
+        else src_run_dir.parent / f"{src_run_dir.name}-sleep"
+    )
+    _, eval_eps = load_split(data_dir)
+    if args.max_eval_turns:
+        eval_eps = select_diverse_turns(
+            eval_eps,
+            max_turns_per_session=args.max_turns_per_session,
+            max_total=args.max_eval_turns,
+            from_end=False,
+        )
+
+    start_adapter = None if args.from_base else src_run_dir / "adapter"
+    sidecar = SidecarModel(
+        model_id=args.model,
+        adapter_dir=start_adapter,
+        lora_cfg=LoRAConfig(
+            num_layers=args.lora_layers,
+            rank=args.lora_rank,
+            scale=args.lora_scale,
+        ),
+        train_cfg=TrainConfig(
+            learning_rate=args.lr,
+            beta=args.beta,
+            nll_weight=args.nll_weight,
+            steps_per_update=args.steps_per_update,
+            batch_size=args.batch_size,
+            replay_ratio=args.replay_ratio,
+        ),
+        prompt_mode=args.prompt_mode,
+        max_context_turns=args.max_context_turns,
+        max_context_chars=args.max_context_chars,
+    )
+    stats = run_sleep_consolidation(
+        sidecar=sidecar,
+        src_run_dir=src_run_dir,
+        out_dir=out_dir,
+        eval_episodes=eval_eps,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        silence_fraction=args.silence_fraction,
+        recency_min=args.recency_min,
+        recency_max=args.recency_max,
+        max_hunch_tokens=args.max_hunch_tokens,
+    )
+    print(json.dumps(stats, indent=2))
+
+
 def _cmd_serve(args: argparse.Namespace) -> None:
     data_dir = Path(args.data_dir).expanduser()
     adapter_dir = Path(args.adapter_dir).expanduser() if args.adapter_dir else data_dir / "live_adapter"
@@ -235,6 +289,19 @@ def main() -> None:
     p_rep.add_argument("--val-every", type=int, default=4)
     p_rep.add_argument("--max-silence-ratio", type=float, default=0.3)
     p_rep.set_defaults(func=_cmd_replay)
+
+    p_con = sub.add_parser("consolidate")
+    _add_model_args(p_con)
+    p_con.add_argument("--src-run-dir", required=True)
+    p_con.add_argument("--out-dir", default="")
+    p_con.add_argument("--from-base", action="store_true")
+    p_con.add_argument("--epochs", type=int, default=3)
+    p_con.add_argument("--silence-fraction", type=float, default=0.25)
+    p_con.add_argument("--recency-min", type=float, default=1.0)
+    p_con.add_argument("--recency-max", type=float, default=2.5)
+    p_con.add_argument("--max-turns-per-session", type=int, default=2)
+    p_con.add_argument("--max-eval-turns", type=int, default=0)
+    p_con.set_defaults(func=_cmd_consolidate)
 
     p_srv = sub.add_parser("serve")
     _add_model_args(p_srv)
