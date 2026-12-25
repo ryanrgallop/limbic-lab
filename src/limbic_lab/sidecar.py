@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 from typing import Literal
@@ -43,6 +44,15 @@ class SidecarModel:
         self._lock = threading.Lock()
 
         self.model, self.tokenizer = mlx_lm.load(model_id)
+        if adapter_dir is not None and (adapter_dir / "adapter_config.json").exists():
+            acfg = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
+            lp = acfg.get("lora_parameters", {})
+            self.lora_cfg = LoRAConfig(
+                num_layers=int(acfg.get("num_layers", self.lora_cfg.num_layers)),
+                rank=int(lp.get("rank", self.lora_cfg.rank)),
+                scale=float(lp.get("scale", self.lora_cfg.scale)),
+                dropout=float(lp.get("dropout", self.lora_cfg.dropout)),
+            )
         load_or_attach_lora(self.model, adapter_dir, self.lora_cfg)
         self.model.eval()
         self.optimizer = optim.AdamW(learning_rate=self.train_cfg.learning_rate)

@@ -10,6 +10,7 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx_lm.tuner.lora import LoRALinear
 
+from limbic_lab.absorb import build_token_chunks, format_sessions_for_absorption
 from limbic_lab.consolidate import build_consolidation_batches, compute_recency_weights
 from limbic_lab.extract import (
     clean_user_input,
@@ -383,4 +384,51 @@ def test_consolidation_recency_and_silence_rebalancing() -> None:
     old_hits = sum(1 for b in batches for p in b if p.pair_id.startswith("c-") and int(p.pair_id[2:]) < 20)
     new_hits = sum(1 for b in batches for p in b if p.pair_id.startswith("c-") and int(p.pair_id[2:]) >= 20)
     assert new_hits > old_hits
+
+    nat_batches = build_consolidation_batches(
+        pairs,
+        batch_size=6,
+        silence_fraction=-1.0,
+        steps_per_epoch=20,
+        rng=random.Random(7),
+    )
+    assert len(nat_batches) == 20
+    assert all(len(b) == 6 for b in nat_batches)
+
+
+def test_absorb_formatting_and_chunking() -> None:
+    eps = [
+        TurnEpisode(
+            "s1",
+            0,
+            "2026-12-14T10:00:00Z",
+            "omb",
+            [],
+            "where are my keys?",
+            "check your jacket pocket.",
+            tool_outcomes=["giant noisy stdout that must be excluded"],
+        ),
+        TurnEpisode(
+            "s1",
+            1,
+            "2026-12-14T10:01:00Z",
+            "omb",
+            [],
+            "found them",
+            "great",
+        ),
+    ]
+    docs = format_sessions_for_absorption(eps)
+    assert len(docs) == 1
+    header, body = docs[0]
+    assert header == "[2026-12-14 | source: omb]\n"
+    assert "giant noisy stdout" not in body
+    assert "User: where are my keys?" in body
+    assert "Assistant: check your jacket pocket." in body
+
+    tok = _ToyTokenizer()
+    chunks = build_token_chunks(docs, tok, chunk_tokens=64, overlap_tokens=8)
+    assert len(chunks) >= 2
+    header_ids = tok.encode(header)
+    assert all(c[: len(header_ids)] == header_ids for c in chunks)
 

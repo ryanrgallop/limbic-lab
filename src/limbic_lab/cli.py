@@ -8,6 +8,7 @@ from pathlib import Path
 
 import uvicorn
 
+from limbic_lab.absorb import AbsorbConfig, run_unsupervised_absorption
 from limbic_lab.consolidate import run_sleep_consolidation
 from limbic_lab.extract import (
     extract_antigravity_sessions,
@@ -160,7 +161,11 @@ def _cmd_consolidate(args: argparse.Namespace) -> None:
             from_end=False,
         )
 
-    start_adapter = None if args.from_base else src_run_dir / "adapter"
+    start_adapter = (
+        Path(args.start_adapter).expanduser()
+        if args.start_adapter
+        else (None if args.from_base else src_run_dir / "adapter")
+    )
     sidecar = SidecarModel(
         model_id=args.model,
         adapter_dir=start_adapter,
@@ -192,6 +197,46 @@ def _cmd_consolidate(args: argparse.Namespace) -> None:
         recency_min=args.recency_min,
         recency_max=args.recency_max,
         max_hunch_tokens=args.max_hunch_tokens,
+    )
+    print(json.dumps(stats, indent=2))
+
+
+def _cmd_absorb(args: argparse.Namespace) -> None:
+    data_dir = Path(args.data_dir).expanduser()
+    train_eps, _ = load_split(data_dir)
+    if args.max_train_turns:
+        train_eps = train_eps[-args.max_train_turns :]
+
+    run_id = args.run_id or datetime.now(timezone.utc).strftime("absorb-%Y%m%d-%H%M%S")
+    out_dir = data_dir / "runs" / run_id
+    start_adapter = Path(args.start_adapter).expanduser() if args.start_adapter else None
+
+    sidecar = SidecarModel(
+        model_id=args.model,
+        adapter_dir=start_adapter,
+        lora_cfg=LoRAConfig(
+            num_layers=args.lora_layers,
+            rank=args.lora_rank,
+            scale=args.lora_scale,
+        ),
+        prompt_mode=args.prompt_mode,
+        max_context_turns=args.max_context_turns,
+        max_context_chars=args.max_context_chars,
+    )
+    stats = run_unsupervised_absorption(
+        sidecar=sidecar,
+        train_episodes=train_eps,
+        out_dir=out_dir,
+        cfg=AbsorbConfig(
+            chunk_tokens=args.chunk_tokens,
+            overlap_tokens=args.overlap_tokens,
+            grad_accum=args.grad_accum,
+            learning_rate=args.lr,
+            min_learning_rate=args.min_lr,
+            warmup_fraction=args.warmup_fraction,
+            epochs=args.epochs,
+            recency_tail_fraction=args.recency_tail_fraction,
+        ),
     )
     print(json.dumps(stats, indent=2))
 
@@ -294,14 +339,29 @@ def main() -> None:
     _add_model_args(p_con)
     p_con.add_argument("--src-run-dir", required=True)
     p_con.add_argument("--out-dir", default="")
+    p_con.add_argument("--start-adapter", default="")
     p_con.add_argument("--from-base", action="store_true")
     p_con.add_argument("--epochs", type=int, default=3)
-    p_con.add_argument("--silence-fraction", type=float, default=0.25)
+    p_con.add_argument("--silence-fraction", type=float, default=-1.0)
     p_con.add_argument("--recency-min", type=float, default=1.0)
     p_con.add_argument("--recency-max", type=float, default=2.5)
     p_con.add_argument("--max-turns-per-session", type=int, default=2)
     p_con.add_argument("--max-eval-turns", type=int, default=0)
     p_con.set_defaults(func=_cmd_consolidate)
+
+    p_abs = sub.add_parser("absorb")
+    _add_model_args(p_abs)
+    p_abs.add_argument("--run-id", default="")
+    p_abs.add_argument("--start-adapter", default="")
+    p_abs.add_argument("--max-train-turns", type=int, default=0)
+    p_abs.add_argument("--chunk-tokens", type=int, default=1024)
+    p_abs.add_argument("--overlap-tokens", type=int, default=64)
+    p_abs.add_argument("--grad-accum", type=int, default=4)
+    p_abs.add_argument("--min-lr", type=float, default=1e-6)
+    p_abs.add_argument("--warmup-fraction", type=float, default=0.05)
+    p_abs.add_argument("--epochs", type=int, default=1)
+    p_abs.add_argument("--recency-tail-fraction", type=float, default=0.3)
+    p_abs.set_defaults(func=_cmd_absorb)
 
     p_srv = sub.add_parser("serve")
     _add_model_args(p_srv)

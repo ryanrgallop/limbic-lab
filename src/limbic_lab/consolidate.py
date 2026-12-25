@@ -49,6 +49,24 @@ def build_consolidation_batches(
     n_steps = steps_per_epoch or max(1, (len(pairs) + batch_size - 1) // batch_size)
     batches: list[list[PreferencePair]] = []
 
+    # Negative silence_fraction keeps the natural silence ratio inside one recency-weighted pool.
+    if silence_fraction < 0.0:
+        all_weights = compute_recency_weights(
+            len(pairs), min_weight=recency_min, max_weight=recency_max
+        )
+        for _ in range(n_steps):
+            pool_idx = list(range(len(pairs)))
+            pool_w = list(all_weights)
+            picks = min(batch_size, len(pool_idx))
+            batch: list[PreferencePair] = []
+            for _ in range(picks):
+                chosen_pos = rng.choices(range(len(pool_idx)), weights=pool_w, k=1)[0]
+                batch.append(pairs[pool_idx.pop(chosen_pos)])
+                pool_w.pop(chosen_pos)
+            rng.shuffle(batch)
+            batches.append(batch)
+        return batches
+
     for step_idx in range(n_steps):
         batch: list[PreferencePair] = []
         if silence_pairs and silence_fraction > 0.0:
