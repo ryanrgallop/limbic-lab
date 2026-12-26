@@ -12,6 +12,13 @@ from mlx_lm.tuner.lora import LoRALinear
 
 from limbic_lab.absorb import build_token_chunks, format_sessions_for_absorption
 from limbic_lab.consolidate import build_consolidation_batches, compute_recency_weights
+from limbic_lab.distill import (
+    MemoryCard,
+    MemoryCue,
+    SFTExample,
+    build_sft_dataset,
+    chunk_markdown_doc,
+)
 from limbic_lab.extract import (
     clean_user_input,
     extract_antigravity_sessions,
@@ -26,9 +33,11 @@ from limbic_lab.prompts import BASE_INSTRUCTION_HEADER, reformat_prompt_for_base
 from limbic_lab.replay import _should_accept_silence, select_diverse_turns
 from limbic_lab.schema import ContextTurn, PreferencePair, TurnEpisode
 from limbic_lab.scorecard import parse_scorecard_json
+from limbic_lab.sft import evaluate_sft_examples, sft_micro_step
 from limbic_lab.train import (
     LoRAConfig,
     TrainConfig,
+    attach_lora,
     completion_logprob,
     dpo_micro_update,
     evaluate_preference_pairs,
@@ -477,4 +486,57 @@ def test_extract_claude_code_and_scorecard_parse(tmp_path: Path) -> None:
     )
     assert parsed["A"]["usefulness"] == 2
     assert parsed["B"]["confabulated"] == 1
+
+
+def test_distill_chunking_grouping_and_sft_step() -> None:
+    md = (
+        "# Main Guide\n\nIntro paragraph with enough text to be kept in the first chunk.\n\n"
+        "## Storage Layout\n\n" + ("Disk details and mount paths for local workstation. " * 25) + "\n\n"
+        "## Network\n\n" + ("Tailnet routing and proxy ports for internal services. " * 25)
+    )
+    chunks = chunk_markdown_doc("guide.md", md, max_chars=800)
+    assert len(chunks) >= 3
+    assert any("Storage Layout" in label for label, _ in chunks)
+
+    cards = [
+        MemoryCard(
+            card_id=f"c-{i}",
+            source="doc:guide.md",
+            domain="infra",
+            importance=2,
+            hunch=f"Concrete standing rule #{i} for host-{i}.",
+            cues=[MemoryCue(context="", query=f"how do i fix host-{i} issue {j}") for j in range(4)],
+        )
+        for i in range(10)
+    ]
+    nat_nones = [
+        SFTExample(f"nn-{i}", f"nc-{i}", "natural_none", [], f"generic question {i}", "NONE")
+        for i in range(15)
+    ]
+    adv_nones = [
+        SFTExample(f"an-{i}", f"ac-{i}", "adversarial_none", [], f"new repo question {i}", "NONE")
+        for i in range(15)
+    ]
+    tr, va, stats = build_sft_dataset(cards, nat_nones, adv_nones, target_none_fraction=0.35, val_fraction=0.2)
+    assert stats["memory_cards"] == 10
+    assert 0.25 <= stats["train_none_fraction"] <= 0.45
+    tr_pos_cards = {x.card_id for x in tr if x.target != "NONE"}
+    va_pos_cards = {x.card_id for x in va if x.target != "NONE"}
+    assert tr_pos_cards.isdisjoint(va_pos_cards)
+    assert len(va_pos_cards) >= 1
+
+    mx.random.seed(0)
+    model = _ToyLM()
+    model.freeze()
+    model.proj.unfreeze(keys=["lora_a", "lora_b"])
+    tok = _ToyTokenizer()
+    p_ids = tok.encode("question about widget")
+    t_ids = tok.encode("widget runs on port 8080", add_special_tokens=False) + [tok.eos_token_id]
+    before = evaluate_sft_examples(model, [(p_ids, t_ids, False)])["loss"]
+    opt = optim.AdamW(learning_rate=5e-2)
+    for _ in range(8):
+        sft_micro_step(model, [(p_ids, t_ids)], opt)
+    after = evaluate_sft_examples(model, [(p_ids, t_ids, False)])["loss"]
+    assert after < before
+
 

@@ -10,12 +10,21 @@ import uvicorn
 
 from limbic_lab.absorb import AbsorbConfig, run_unsupervised_absorption
 from limbic_lab.consolidate import run_sleep_consolidation
+from limbic_lab.distill import (
+    build_sft_dataset,
+    distill_docs_dir,
+    distill_transcript_episodes,
+    generate_adversarial_nones,
+    read_sft_examples,
+    write_jsonl,
+)
 from limbic_lab.extract import (
     extract_antigravity_sessions,
     extract_claude_code_sessions,
     extract_generic_jsonl,
     extract_omb_sqlite_sessions,
     merge_sessions_chronologically,
+    read_episodes_jsonl,
     split_sessions_chronologically,
     write_episodes_jsonl,
 )
@@ -24,6 +33,7 @@ from limbic_lab.replay import load_split, run_offline_replay, select_diverse_tur
 from limbic_lab.schema import default_data_dir
 from limbic_lab.scorecard import load_candidate_run, run_blind_scorecard
 from limbic_lab.server import create_app
+from limbic_lab.sft import SFTConfig, run_sft_training
 from limbic_lab.sidecar import SidecarModel
 from limbic_lab.train import LoRAConfig, TrainConfig
 
@@ -260,6 +270,138 @@ def _cmd_absorb(args: argparse.Namespace) -> None:
     print(json.dumps(stats, indent=2))
 
 
+def _cmd_distill(args: argparse.Namespace) -> None:
+    data_dir = Path(args.data_dir).expanduser()
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else data_dir / "distilled"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cards = []
+    natural_nones = []
+
+    if args.docs_dir:
+        doc_cards = distill_docs_dir(
+            docs_dir=Path(args.docs_dir).expanduser(),
+            llm_url=args.judge_url,
+            llm_model=args.judge_model,
+            llm_api_key=args.judge_api_key,
+            max_chunks=args.max_doc_chunks,
+            workers=args.workers,
+        )
+        cards.extend(doc_cards)
+
+    if args.train_episodes or not args.docs_only:
+        if args.train_episodes:
+            train_eps = read_episodes_jsonl(Path(args.train_episodes).expanduser())
+        else:
+            train_eps, _ = load_split(data_dir)
+        selected = select_diverse_turns(
+            train_eps,
+            max_turns_per_session=args.max_turns_per_session,
+            max_total=args.max_transcript_turns,
+            from_end=True,
+        )
+        tr_cards, nat_nones = distill_transcript_episodes(
+            episodes=selected,
+            llm_url=args.judge_url,
+            llm_model=args.judge_model,
+            llm_api_key=args.judge_api_key,
+            workers=args.workers,
+            max_context_turns=args.max_context_turns,
+            max_context_chars=args.max_context_chars,
+        )
+        cards.extend(tr_cards)
+        natural_nones.extend(nat_nones)
+
+    domains = [c.domain for c in cards]
+    pos_est = sum(len(c.cues) for c in cards)
+    adv_target = args.adversarial_nones
+    if adv_target < 0:
+        desired_total_nones = int(round(pos_est * args.none_fraction / max(1.0 - args.none_fraction, 0.05)))
+        adv_target = max(25, desired_total_nones // 2 + 25)
+
+    adv_nones = generate_adversarial_nones(
+        domains=domains,
+        target_count=adv_target,
+        llm_url=args.judge_url,
+        llm_model=args.judge_model,
+        llm_api_key=args.judge_api_key,
+        workers=min(4, args.workers),
+    )
+
+    train_ex, val_ex, stats = build_sft_dataset(
+        cards=cards,
+        natural_nones=natural_nones,
+        adversarial_nones=adv_nones,
+        target_none_fraction=args.none_fraction,
+        val_fraction=args.val_fraction,
+        seed=args.seed,
+    )
+
+    write_jsonl((c.to_dict() for c in cards), out_dir / "memory_bank.jsonl")
+    write_jsonl((e.to_dict() for e in train_ex), out_dir / "sft_train.jsonl")
+    write_jsonl((e.to_dict() for e in val_ex), out_dir / "sft_val.jsonl")
+    (out_dir / "distill_stats.json").write_text(
+        json.dumps(stats, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps({"out_dir": str(out_dir), **stats}, indent=2))
+
+
+def _cmd_sft(args: argparse.Namespace) -> None:
+    data_dir = Path(args.data_dir).expanduser()
+    dataset_dir = Path(args.dataset_dir).expanduser()
+    train_ex = read_sft_examples(dataset_dir / "sft_train.jsonl")
+    val_ex = read_sft_examples(dataset_dir / "sft_val.jsonl") if (dataset_dir / "sft_val.jsonl").exists() else []
+    if args.max_train_examples:
+        train_ex = train_ex[: args.max_train_examples]
+
+    _, eval_eps = load_split(data_dir)
+    if args.max_eval_turns:
+        eval_eps = select_diverse_turns(
+            eval_eps,
+            max_turns_per_session=args.max_turns_per_session,
+            max_total=args.max_eval_turns,
+            from_end=False,
+        )
+
+    run_id = args.run_id or datetime.now(timezone.utc).strftime("sft-%Y%m%d-%H%M%S")
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else data_dir / "runs" / run_id
+    start_adapter = Path(args.start_adapter).expanduser() if args.start_adapter else None
+
+    sidecar = SidecarModel(
+        model_id=args.model,
+        adapter_dir=start_adapter,
+        lora_cfg=LoRAConfig(
+            num_layers=args.lora_layers,
+            rank=args.lora_rank,
+            scale=args.lora_scale,
+        ),
+        prompt_mode=args.prompt_mode,
+        max_context_turns=args.max_context_turns,
+        max_context_chars=args.max_context_chars,
+    )
+    lock_path = data_dir / ".mlx_train.lock" if not args.no_lock else None
+    stats = run_sft_training(
+        sidecar=sidecar,
+        train_examples=train_ex,
+        val_examples=val_ex,
+        eval_episodes=eval_eps,
+        out_dir=out_dir,
+        cfg=SFTConfig(
+            epochs=args.epochs,
+            grad_accum=args.grad_accum,
+            learning_rate=args.lr,
+            min_learning_rate=args.min_lr,
+            warmup_fraction=args.warmup_fraction,
+            max_seq_tokens=args.max_seq_tokens,
+            max_hunch_tokens=args.max_hunch_tokens,
+            seed=args.seed,
+        ),
+        lock_path=lock_path,
+    )
+    print(json.dumps({"out_dir": str(out_dir), **stats}, indent=2))
+
+
 def _cmd_scorecard(args: argparse.Namespace) -> None:
     data_dir = Path(args.data_dir).expanduser()
     eval_path = (
@@ -416,6 +558,45 @@ def main() -> None:
     p_abs.add_argument("--epochs", type=int, default=1)
     p_abs.add_argument("--recency-tail-fraction", type=float, default=0.3)
     p_abs.set_defaults(func=_cmd_absorb)
+
+    p_dis = sub.add_parser("distill")
+    p_dis.add_argument("--docs-dir", default="")
+    p_dis.add_argument("--docs-only", action="store_true")
+    p_dis.add_argument("--max-doc-chunks", type=int, default=0)
+    p_dis.add_argument("--train-episodes", default="")
+    p_dis.add_argument("--max-turns-per-session", type=int, default=2)
+    p_dis.add_argument("--max-transcript-turns", type=int, default=600)
+    p_dis.add_argument("--max-context-turns", type=int, default=2)
+    p_dis.add_argument("--max-context-chars", type=int, default=1200)
+    p_dis.add_argument("--none-fraction", type=float, default=0.35)
+    p_dis.add_argument("--adversarial-nones", type=int, default=-1)
+    p_dis.add_argument("--val-fraction", type=float, default=0.08)
+    p_dis.add_argument("--workers", type=int, default=6)
+    p_dis.add_argument("--seed", type=int, default=42)
+    p_dis.add_argument("--out-dir", default="")
+    p_dis.add_argument("--judge-url", default=os.environ.get("LIMBIC_JUDGE_URL", ""))
+    p_dis.add_argument("--judge-model", default=os.environ.get("LIMBIC_JUDGE_MODEL", ""))
+    p_dis.add_argument("--judge-api-key", default=os.environ.get("LIMBIC_JUDGE_API_KEY", "not-needed"))
+    p_dis.add_argument("--data-dir", default=str(default_data_dir()))
+    p_dis.set_defaults(func=_cmd_distill)
+
+    p_sft = sub.add_parser("sft")
+    _add_model_args(p_sft)
+    p_sft.add_argument("--dataset-dir", required=True)
+    p_sft.add_argument("--run-id", default="")
+    p_sft.add_argument("--out-dir", default="")
+    p_sft.add_argument("--start-adapter", default="")
+    p_sft.add_argument("--max-train-examples", type=int, default=0)
+    p_sft.add_argument("--epochs", type=int, default=5)
+    p_sft.add_argument("--grad-accum", type=int, default=8)
+    p_sft.add_argument("--min-lr", type=float, default=3e-6)
+    p_sft.add_argument("--warmup-fraction", type=float, default=0.05)
+    p_sft.add_argument("--max-seq-tokens", type=int, default=1024)
+    p_sft.add_argument("--max-turns-per-session", type=int, default=2)
+    p_sft.add_argument("--max-eval-turns", type=int, default=30)
+    p_sft.add_argument("--seed", type=int, default=42)
+    p_sft.add_argument("--no-lock", action="store_true")
+    p_sft.set_defaults(func=_cmd_sft)
 
     p_sc = sub.add_parser("scorecard")
     p_sc.add_argument("--run", action="append", required=True, help="label=path/to/comparison.json[::field]")
