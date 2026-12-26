@@ -8,6 +8,7 @@ from pathlib import Path
 import mlx.core as mx
 from mlx.utils import tree_flatten
 
+from limbic_lab.prompts import reformat_prompt_for_base
 from limbic_lab.replay import _is_none_hunch
 from limbic_lab.schema import ContextTurn, PreferencePair, TurnEpisode
 from limbic_lab.sidecar import SidecarModel
@@ -165,20 +166,34 @@ def run_sleep_consolidation(
 
     replay_pairs = ReplayBuffer(src_run_dir / "replay_buffer.jsonl").pairs
     val_pairs = _read_val_pairs(src_run_dir / "val_pairs.jsonl")
+    if sidecar.prompt_mode == "base":
+        replay_pairs = [
+            PreferencePair(
+                **{**p.to_dict(), "prompt": reformat_prompt_for_base(p.prompt)}
+            )
+            for p in replay_pairs
+        ]
+        val_pairs = [
+            PreferencePair(
+                **{**p.to_dict(), "prompt": reformat_prompt_for_base(p.prompt)}
+            )
+            for p in val_pairs
+        ]
     matched_eval, prior_by_key = _load_eval_episodes_from_run(src_run_dir, eval_episodes)
+    fresh_baseline = sidecar.prompt_mode == "base"
 
-    # Measure pre-sleep (wake-only) P(NONE) and hunches on the exact held-out turns before modifying weights.
+    # Measure pre-sleep (epoch 0) P(NONE) and hunches on the exact held-out turns before modifying weights.
     wake_eval_cache: dict[tuple[str, int], dict] = {}
     for ep in matched_eval:
         key = (ep.session_id, ep.turn_index)
         prompt = sidecar.format_prompt(ep.context_turns, ep.query)
         prior = prior_by_key.get(key, {})
-        base_hunch = prior.get("base_hunch")
+        base_hunch = None if fresh_baseline else prior.get("base_hunch")
         if base_hunch is None:
             base_hunch = sidecar.generate_hunch(
                 prompt, max_tokens=max_hunch_tokens, temperature=0.0, use_base_only=True
             )
-        wake_hunch = prior.get("trained_hunch")
+        wake_hunch = None if fresh_baseline else prior.get("trained_hunch")
         if wake_hunch is None:
             wake_hunch = sidecar.generate_hunch(
                 prompt, max_tokens=max_hunch_tokens, temperature=0.0, use_base_only=False

@@ -21,6 +21,7 @@ from limbic_lab.extract import (
     split_sessions_chronologically,
 )
 from limbic_lab.judge import parse_judge_json, sanitize_judge_text
+from limbic_lab.prompts import BASE_FEW_SHOT_PREFIX, reformat_prompt_for_base
 from limbic_lab.replay import _should_accept_silence, select_diverse_turns
 from limbic_lab.schema import ContextTurn, PreferencePair, TurnEpisode
 from limbic_lab.train import (
@@ -431,4 +432,14 @@ def test_absorb_formatting_and_chunking() -> None:
     assert len(chunks) >= 2
     header_ids = tok.encode(header)
     assert all(c[: len(header_ids)] == header_ids for c in chunks)
+
+    inst_prompt = (
+        "<bos><|turn>system\nSys<turn|>\n<|turn>user\n"
+        "Recent context:\n(new session)\n\nNew user message:\nhi\n\n"
+        "Hunch (unstated cross-session memory only, or NONE):<turn|>\n<|turn>model\n"
+    )
+    base_prompt = reformat_prompt_for_base(inst_prompt)
+    assert base_prompt.startswith(BASE_FEW_SHOT_PREFIX)
+    assert "<|turn>" not in base_prompt
+    assert "New user message:\nhi" in base_prompt
 

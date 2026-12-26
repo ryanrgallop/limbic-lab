@@ -8,7 +8,7 @@ from typing import Literal
 import mlx.core as mx
 import mlx.optimizers as optim
 import mlx_lm
-from mlx_lm.sample_utils import make_sampler
+from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
 from limbic_lab.prompts import format_sidecar_prompt
 from limbic_lab.schema import ContextTurn, PreferencePair
@@ -73,9 +73,15 @@ class SidecarModel:
         max_tokens: int = 96,
         temperature: float = 0.2,
         top_p: float = 0.9,
+        repetition_penalty: float = 1.1,
         use_base_only: bool = False,
     ) -> str:
         sampler = make_sampler(temp=temperature, top_p=top_p)
+        logits_processors = (
+            make_logits_processors(repetition_penalty=repetition_penalty)
+            if repetition_penalty and repetition_penalty > 1.0
+            else None
+        )
         with self._lock:
             if use_base_only:
                 with lora_disabled(self.model):
@@ -85,6 +91,7 @@ class SidecarModel:
                         prompt=prompt,
                         max_tokens=max_tokens,
                         sampler=sampler,
+                        logits_processors=logits_processors,
                         verbose=False,
                     )
             else:
@@ -94,6 +101,7 @@ class SidecarModel:
                     prompt=prompt,
                     max_tokens=max_tokens,
                     sampler=sampler,
+                    logits_processors=logits_processors,
                     verbose=False,
                 )
             mx.clear_cache()
@@ -181,7 +189,7 @@ class SidecarModel:
 def _clean_hunch(raw: str, mode: Literal["instruct", "base"]) -> str:
     text = raw.strip()
     if mode == "base":
-        for stop_marker in ("\nRecent context:", "\nUser:", "\nNew user message:", "\n\n\n"):
+        for stop_marker in ("\nRecent context:", "\nUser:", "\nNew user message:", "\nHunch", "\n\n"):
             idx = text.find(stop_marker)
             if idx != -1:
                 text = text[:idx].strip()

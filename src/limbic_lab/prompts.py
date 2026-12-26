@@ -139,6 +139,21 @@ def format_sidecar_prompt(
     return f"{SIDECAR_SYSTEM_PROMPT}\n\n{user_payload}\n"
 
 
+def reformat_prompt_for_base(prompt: str) -> str:
+    """Converts an instruct-templated sidecar prompt into plain base-model completion format."""
+    if prompt.startswith(BASE_FEW_SHOT_PREFIX):
+        return prompt
+    start = prompt.find("Recent context:\n")
+    if start == -1:
+        return BASE_FEW_SHOT_PREFIX + prompt.strip() + "\n"
+    body = prompt[start:]
+    for end_marker in ("<turn|>", "<end_of_turn>", "<|eot_id|>", "<|im_end|>"):
+        cut = body.find(end_marker)
+        if cut != -1:
+            body = body[:cut]
+    return BASE_FEW_SHOT_PREFIX + body.strip() + "\n"
+
+
 def build_judge_messages(
     episode: TurnEpisode,
     live_hunch: str,
