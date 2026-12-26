@@ -328,7 +328,7 @@ def _cmd_distill(args: argparse.Namespace) -> None:
     adv_target = args.adversarial_nones
     if adv_target < 0:
         desired_total_nones = int(round(pos_est * args.none_fraction / max(1.0 - args.none_fraction, 0.05)))
-        adv_target = max(25, desired_total_nones // 2 + 25)
+        adv_target = max(25, desired_total_nones - len(natural_nones) + 50, desired_total_nones // 2 + 25)
 
     adv_nones = generate_adversarial_nones(
         domains=domains,
