@@ -525,6 +525,19 @@ def test_distill_chunking_grouping_and_sft_step() -> None:
     assert tr_pos_cards.isdisjoint(va_pos_cards)
     assert len(va_pos_cards) >= 1
 
+    # Verify SFTExample JSON round-trip with ContextTurn and narrator-context rejection.
+    ex_with_ctx = SFTExample(
+        "e1", "c1", "doc_memory", [ContextTurn("user", "hi"), ContextTurn("assistant", "hello")], "q", "h"
+    )
+    rt = SFTExample.from_dict(ex_with_ctx.to_dict())
+    assert len(rt.context_turns) == 2 and rt.context_turns[1].content == "hello"
+
+    from limbic_lab.distill import _context_string_to_turns
+
+    assert _context_string_to_turns("User is debugging memory usage") == []
+    parsed_turns = _context_string_to_turns("User: check disk\nAssistant: 80% full")
+    assert len(parsed_turns) == 2 and parsed_turns[0].role == "user"
+
     mx.random.seed(0)
     model = _ToyLM()
     model.freeze()

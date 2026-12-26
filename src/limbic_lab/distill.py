@@ -37,7 +37,9 @@ DOC_DISTILL_SYSTEM_PROMPT = (
     "  * direct mentions using the real project/host/tool name,\n"
     "  * aliases or casual shorthand (without naming the exact entity),\n"
     "  * symptom-only / problem queries where the memory is the missing context,\n"
-    "  * ~25% short-context follow-ups (provide a brief 'context' string of 1 prior exchange).\n"
+    "  * ~20% short-context follow-ups: set 'context' to an actual 1-turn dialogue formatted as "
+    "'User: <msg>\\nAssistant: <reply>' (NEVER third-person narration like 'User is doing X'); "
+    "leave 'context' as empty string \"\" for the other ~80%.\n"
     "- NEVER LEAK THE HUNCH INTO THE CUE: The hunch must be genuinely UNSTATED by the cue.\n"
     "- Keep each hunch terse: 1 to 2 crisp plain lines (under 45 words total), no markdown headers, no bullet clutter.\n\n"
     "Respond ONLY with a single JSON object:\n"
@@ -61,7 +63,8 @@ TRANSCRIPT_DISTILL_SYSTEM_PROMPT = (
     "    2 = useful workflow, repo/tool relationship, or clear habit (generate 5 varied cues)\n"
     "    3 = core stack topology, hard standing rule, or major recurring pattern (generate 8 varied cues)\n"
     "- Include messy, casual, implicit user cues (covering aliases and symptom-only phrasings). "
-    "The hunch MUST NOT simply restate the cue.\n"
+    "Leave 'context' as \"\" for ~80% of cues; if non-empty, write actual 'User: ...\\nAssistant: ...' "
+    "dialogue (NEVER third-person narration). The hunch MUST NOT simply restate the cue.\n"
     "- Keep the hunch to 1 or 2 terse plain lines (under 45 words). No brittle one-off log lines.\n\n"
     "Respond ONLY with a single JSON object:\n"
     '{"importance": 0|1|2|3, "domain": "short_tag", "hunch": "...", '
@@ -77,7 +80,8 @@ ADVERSARIAL_NONE_SYSTEM_PROMPT = (
     "Python packages, smart-home glitches, web scraping tools, real-estate questions, household tasks, "
     "new AI models/papers, general coding/math questions) BUT refer to novel, unfamiliar, or generic "
     "items where NO prior personal memory applies and the sidecar MUST stay silent (output NONE).\n"
-    "Include ~30% with a brief 1-turn 'context' string and ~70% with empty context (new session).\n\n"
+    "Include ~25% with actual brief 'User: ...\\nAssistant: ...' dialogue in 'context' (never third-person narration) "
+    "and ~75% with empty string \"\" in 'context' (new session).\n\n"
     "Respond ONLY with a single JSON object:\n"
     '{"nones": [{"context": "", "query": "messy realistic user message"}]}'
 )
@@ -155,7 +159,7 @@ class SFTExample:
             "example_id": self.example_id,
             "card_id": self.card_id,
             "kind": self.kind,
-            "context_turns": [t.to_dict() for t in self.context_turns],
+            "context_turns": [{"role": t.role, "content": t.content} for t in self.context_turns],
             "query": self.query,
             "target": self.target,
             "source": self.source,
@@ -167,7 +171,7 @@ class SFTExample:
             example_id=str(data["example_id"]),
             card_id=str(data["card_id"]),
             kind=str(data.get("kind") or "memory"),
-            context_turns=[ContextTurn.from_dict(t) for t in data.get("context_turns", [])],
+            context_turns=[ContextTurn(role=t["role"], content=t["content"]) for t in data.get("context_turns", [])],
             query=str(data["query"]),
             target=str(data["target"]),
             source=str(data.get("source") or ""),
@@ -211,6 +215,10 @@ def _context_string_to_turns(ctx: str) -> list[ContextTurn]:
     text = ctx.strip()
     if not text or text.lower() in {"(new session)", "none", "n/a"}:
         return []
+    # Only accept real dialogue formatted with explicit User:/Assistant: markers;
+    # drop third-person narrator summaries so training context matches live runtime format.
+    if not re.search(r"(?im)^(user|assistant):", text):
+        return []
     turns: list[ContextTurn] = []
     for line in text.splitlines():
         line = line.strip()
@@ -218,17 +226,18 @@ def _context_string_to_turns(ctx: str) -> list[ContextTurn]:
             continue
         low = line.lower()
         if low.startswith("user:"):
-            turns.append(ContextTurn(role="user", content=line[5:].strip()))
+            body = line[5:].strip()
+            if body:
+                turns.append(ContextTurn(role="user", content=body))
         elif low.startswith("assistant:"):
-            turns.append(ContextTurn(role="assistant", content=line[10:].strip()))
-        else:
-            if turns:
-                turns[-1] = ContextTurn(
-                    role=turns[-1].role,
-                    content=turns[-1].content + " " + line,
-                )
-            else:
-                turns.append(ContextTurn(role="user", content=line))
+            body = line[10:].strip()
+            if body:
+                turns.append(ContextTurn(role="assistant", content=body))
+        elif turns:
+            turns[-1] = ContextTurn(
+                role=turns[-1].role,
+                content=turns[-1].content + " " + line,
+            )
     return turns[-2:]
 
 
