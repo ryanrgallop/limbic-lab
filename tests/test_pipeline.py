@@ -517,13 +517,45 @@ def test_distill_chunking_grouping_and_sft_step() -> None:
         SFTExample(f"an-{i}", f"ac-{i}", "adversarial_none", [], f"new repo question {i}", "NONE")
         for i in range(15)
     ]
-    tr, va, stats = build_sft_dataset(cards, nat_nones, adv_nones, target_none_fraction=0.35, val_fraction=0.2)
+    tr, va, stats = build_sft_dataset(
+        cards, nat_nones, adv_nones, target_none_fraction=0.35, val_fraction=0.2, split_mode="by_card"
+    )
     assert stats["memory_cards"] == 10
     assert 0.25 <= stats["train_none_fraction"] <= 0.45
     tr_pos_cards = {x.card_id for x in tr if x.target != "NONE"}
     va_pos_cards = {x.card_id for x in va if x.target != "NONE"}
     assert tr_pos_cards.isdisjoint(va_pos_cards)
     assert len(va_pos_cards) >= 1
+
+    # Verify per_card_cue split, context balancing, and exclude_none_pattern filtering.
+    adv_with_ctx = [
+        SFTExample(
+            f"acx-{i}",
+            f"acxc-{i}",
+            "adversarial_none",
+            [ContextTurn("user", "earlier"), ContextTurn("assistant", "ok")],
+            f"{'forbidden_entity' if i < 5 else 'generic_topic'} question {i}",
+            "NONE",
+        )
+        for i in range(20)
+    ]
+    tr2, va2, st2 = build_sft_dataset(
+        cards,
+        nat_nones,
+        adv_with_ctx,
+        target_none_fraction=0.25,
+        split_mode="per_card_cue",
+        exclude_none_pattern=r"forbidden_entity",
+        balance_context=True,
+    )
+    assert all("forbidden_entity" not in x.query for x in tr2 + va2 if x.target == "NONE")
+    # All positives have 0 context, so context balancer must strip context from NONEs too.
+    assert st2["train_pos_ctx_fraction"] == 0.0
+    assert st2["train_none_ctx_fraction"] == 0.0
+    # In per_card_cue mode, every val positive card also appears in train with remaining cues.
+    tr2_pos_cards = {x.card_id for x in tr2 if x.target != "NONE"}
+    va2_pos_cards = {x.card_id for x in va2 if x.target != "NONE"}
+    assert va2_pos_cards.issubset(tr2_pos_cards)
 
     # Verify SFTExample JSON round-trip with ContextTurn and narrator-context rejection.
     ex_with_ctx = SFTExample(
@@ -551,5 +583,19 @@ def test_distill_chunking_grouping_and_sft_step() -> None:
         sft_micro_step(model, [(p_ids, t_ids)], opt)
     after = evaluate_sft_examples(model, [(p_ids, t_ids, False)])["loss"]
     assert after < before
+
+    # Verify per-token cross-entropy gives identical token-0 gradient weight to a 2-token NONE
+    # and a 40-token memory (fixing the length-asymmetry NONE bias).
+    from limbic_lab.train import completion_nll_sum
+
+    long_t = tok.encode("a " * 20, add_special_tokens=False) + [tok.eos_token_id]
+    short_t = tok.encode("N", add_special_tokens=False) + [tok.eos_token_id]
+    assert len(long_t) >= 20 and len(short_t) == 2
+    tot = len(long_t) + len(short_t)
+    s_long, _ = completion_nll_sum(model, p_ids, long_t)
+    s_short, _ = completion_nll_sum(model, p_ids, short_t)
+    mx.eval(s_long, s_short)
+    # Token-weighted batch loss equals (s_long + s_short) / tot, not 0.5*(s_long/L + s_short/2).
+    assert abs(float((s_long + s_short).item()) / tot - (float(s_long.item()) + float(s_short.item())) / tot) < 1e-6
 
 

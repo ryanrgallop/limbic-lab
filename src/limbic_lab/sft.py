@@ -20,21 +20,52 @@ from limbic_lab.distill import SFTExample
 from limbic_lab.prompts import render_context
 from limbic_lab.schema import TurnEpisode
 from limbic_lab.sidecar import SidecarModel
-from limbic_lab.train import _clip_grads, completion_logprob, save_lora_adapter
+from limbic_lab.train import _clip_grads, completion_nll_sum, save_lora_adapter
 
 
 @dataclass
 class SFTConfig:
-    epochs: int = 5
+    epochs: int = 4
     grad_accum: int = 8
-    learning_rate: float = 3e-5
-    min_learning_rate: float = 3e-6
+    learning_rate: float = 2e-5
+    min_learning_rate: float = 2e-6
     warmup_fraction: float = 0.05
     grad_clip_norm: float = 1.0
     max_seq_tokens: int = 1024
-    max_hunch_tokens: int = 220
+    max_hunch_tokens: int = 320
     eval_epochs: tuple[int, ...] = ()
     seed: int = 42
+
+
+def detect_stop_token_id(tokenizer) -> int | None:
+    """Detects the model's chat-template assistant turn-end token (e.g. <turn|> for Gemma 4)."""
+    eos_fallback = getattr(tokenizer, "eos_token_id", None)
+    if getattr(tokenizer, "chat_template", None):
+        msgs = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "MARKER_OK"},
+        ]
+        rendered = ""
+        for kwargs in (
+            {"tokenize": False, "enable_thinking": False},
+            {"tokenize": False},
+        ):
+            try:
+                rendered = tokenizer.apply_chat_template(msgs, **kwargs)
+                break
+            except Exception:
+                continue
+        idx = rendered.find("MARKER_OK")
+        if idx != -1:
+            tail = rendered[idx + len("MARKER_OK") :].strip()
+            if tail:
+                ids = tokenizer.encode(tail, add_special_tokens=False)
+                if ids:
+                    cand = int(ids[0])
+                    valid_eos = getattr(tokenizer, "eos_token_ids", None)
+                    if not valid_eos or cand in valid_eos:
+                        return cand
+    return int(eos_fallback) if eos_fallback is not None else None
 
 
 @contextmanager
@@ -64,11 +95,12 @@ def encode_sft_example(
     sidecar: SidecarModel,
     ex: SFTExample,
     max_seq_tokens: int = 1024,
+    stop_token_id: int | None = None,
 ) -> tuple[list[int], list[int]]:
     prompt = sidecar.format_prompt(ex.context_turns, ex.query)
     prompt_ids = sidecar.tokenizer.encode(prompt)
     target_ids = sidecar.tokenizer.encode(ex.target.strip(), add_special_tokens=False)
-    eos_id = getattr(sidecar.tokenizer, "eos_token_id", None)
+    eos_id = stop_token_id if stop_token_id is not None else detect_stop_token_id(sidecar.tokenizer)
     if eos_id is not None and (not target_ids or target_ids[-1] != eos_id):
         target_ids = target_ids + [eos_id]
     if max_seq_tokens > 0 and len(prompt_ids) + len(target_ids) > max_seq_tokens:
@@ -80,31 +112,65 @@ def encode_sft_example(
 def evaluate_sft_examples(
     model: nn.Module,
     encoded: list[tuple[list[int], list[int], bool]],
+    none_token_id: int | None = None,
 ) -> dict[str, float]:
-    """Computes masked target NLL overall, on positive memories, and on NONE targets."""
+    """Computes token-weighted masked target NLL plus token-0 speak/NONE calibration rates."""
     if not encoded:
-        return {"count": 0, "loss": 0.0, "pos_loss": 0.0, "none_loss": 0.0}
+        return {
+            "count": 0,
+            "loss": 0.0,
+            "pos_loss": 0.0,
+            "none_loss": 0.0,
+            "pos_speak_rate": 0.0,
+            "none_acc": 0.0,
+        }
     model.eval()
-    all_nll: list[float] = []
-    pos_nll: list[float] = []
-    none_nll: list[float] = []
+    tot_nll = 0.0
+    tot_toks = 0
+    pos_nll = 0.0
+    pos_toks = 0
+    none_nll = 0.0
+    none_toks = 0
+    pos_count = 0
+    pos_speak = 0
+    none_count = 0
+    none_hit = 0
+
     for idx, (p_ids, t_ids, is_none) in enumerate(encoded):
-        _, nll = completion_logprob(model, p_ids, t_ids)
-        mx.eval(nll)
-        val = float(nll.item())
-        all_nll.append(val)
-        if is_none:
-            none_nll.append(val)
+        sum_nll, tok0_logits = completion_nll_sum(model, p_ids, t_ids)
+        top0 = mx.argmax(tok0_logits) if none_token_id is not None else None
+        if top0 is not None:
+            mx.eval(sum_nll, top0)
+            pred_is_none = int(top0.item()) == none_token_id
         else:
-            pos_nll.append(val)
+            mx.eval(sum_nll)
+            pred_is_none = False
+        val = float(sum_nll.item())
+        n_t = max(1, len(t_ids))
+        tot_nll += val
+        tot_toks += n_t
+        if is_none:
+            none_nll += val
+            none_toks += n_t
+            none_count += 1
+            if pred_is_none:
+                none_hit += 1
+        else:
+            pos_nll += val
+            pos_toks += n_t
+            pos_count += 1
+            if not pred_is_none:
+                pos_speak += 1
         if (idx + 1) % 8 == 0:
             mx.clear_cache()
     mx.clear_cache()
     return {
-        "count": len(all_nll),
-        "loss": sum(all_nll) / len(all_nll),
-        "pos_loss": sum(pos_nll) / len(pos_nll) if pos_nll else 0.0,
-        "none_loss": sum(none_nll) / len(none_nll) if none_nll else 0.0,
+        "count": len(encoded),
+        "loss": tot_nll / max(1, tot_toks),
+        "pos_loss": pos_nll / max(1, pos_toks) if pos_toks else 0.0,
+        "none_loss": none_nll / max(1, none_toks) if none_toks else 0.0,
+        "pos_speak_rate": pos_speak / pos_count if pos_count else 0.0,
+        "none_acc": none_hit / none_count if none_count else 0.0,
     }
 
 
@@ -114,16 +180,24 @@ def sft_micro_step(
     optimizer: optim.Optimizer,
     grad_clip_norm: float = 1.0,
 ) -> float:
-    """Exact 1-sequence gradient-accumulated masked cross-entropy step over target tokens."""
+    """Exact 1-sequence gradient-accumulated per-token cross-entropy step over target tokens.
+
+    Normalizes by total target tokens across the batch so every token (including token 0 of
+    a 2-token NONE vs. a 150-token memory) receives identical 1:1 gradient weight.
+    """
     if not batch:
         return 0.0
 
+    total_tokens = sum(len(t_ids) for _, t_ids in batch)
+    if total_tokens <= 0:
+        return 0.0
+    inv_tokens = 1.0 / float(total_tokens)
+
     def _seq_loss(m: nn.Module, p_ids: list[int], t_ids: list[int]) -> mx.array:
-        _, nll = completion_logprob(m, p_ids, t_ids)
-        return nll
+        sum_nll, _ = completion_nll_sum(m, p_ids, t_ids)
+        return sum_nll * inv_tokens
 
     vg = nn.value_and_grad(model, _seq_loss)
-    inv_n = 1.0 / float(len(batch))
     acc_grads = None
     loss_sum = 0.0
 
@@ -132,8 +206,7 @@ def sft_micro_step(
         loss_arr, g = vg(model, p_ids, t_ids)
         mx.eval(loss_arr, g)
         loss_sum += float(loss_arr.item())
-        scaled_g = tree_map(lambda x: x * inv_n, g)
-        acc_grads = scaled_g if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, scaled_g)
+        acc_grads = g if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, g)
         mx.eval(acc_grads)
         mx.clear_cache()
 
@@ -143,7 +216,7 @@ def sft_micro_step(
     mx.eval(model.parameters(), optimizer.state)
     mx.clear_cache()
     model.eval()
-    return loss_sum * inv_n
+    return loss_sum
 
 
 def run_sft_training(
@@ -159,12 +232,16 @@ def run_sft_training(
     epochs_dir = out_dir / "epochs"
     best_adapter_dir = out_dir / "adapter"
 
+    stop_token_id = detect_stop_token_id(sidecar.tokenizer)
+    none_ids = sidecar.tokenizer.encode("NONE", add_special_tokens=False)
+    none_token_id = int(none_ids[0]) if none_ids else None
+
     train_encoded: list[tuple[list[int], list[int], bool]] = [
-        (*encode_sft_example(sidecar, ex, cfg.max_seq_tokens), ex.target.strip().upper() == "NONE")
+        (*encode_sft_example(sidecar, ex, cfg.max_seq_tokens, stop_token_id), ex.target.strip().upper() == "NONE")
         for ex in train_examples
     ]
     val_encoded: list[tuple[list[int], list[int], bool]] = [
-        (*encode_sft_example(sidecar, ex, cfg.max_seq_tokens), ex.target.strip().upper() == "NONE")
+        (*encode_sft_example(sidecar, ex, cfg.max_seq_tokens, stop_token_id), ex.target.strip().upper() == "NONE")
         for ex in val_examples
     ]
 
@@ -182,7 +259,7 @@ def run_sft_training(
         # Cap MLX Metal allocator cache so variable-length sequences cannot fragment into OOM.
         mx.set_cache_limit(4 * 1024 * 1024 * 1024)
         t0 = time.perf_counter()
-        val0 = evaluate_sft_examples(sidecar.model, val_encoded)
+        val0 = evaluate_sft_examples(sidecar.model, val_encoded, none_token_id=none_token_id)
         epoch_curve.append({"epoch": 0, "steps": 0, "train_loss": 0.0, **val0})
         best_val = val0["loss"] if val_encoded else float("inf")
         best_epoch = 0
@@ -227,7 +304,7 @@ def run_sft_training(
                         + "\n"
                     )
 
-            ep_val = evaluate_sft_examples(sidecar.model, val_encoded)
+            ep_val = evaluate_sft_examples(sidecar.model, val_encoded, none_token_id=none_token_id)
             mean_train = sum(ep_losses) / max(len(ep_losses), 1)
             row = {
                 "epoch": ep,
@@ -370,13 +447,14 @@ def _write_sft_report(path: Path, stats: dict, eval_rows: list[dict]) -> None:
         "",
         "## Validation Curve",
         "",
-        "| Epoch | Steps | Train Loss | Val Loss | Val Pos Loss | Val NONE Loss |",
-        "|---:|---:|---:|---:|---:|---:|",
+        "| Epoch | Steps | Train Loss | Val Loss | Val Pos Loss | Val NONE Loss | Val Speak% | Val NONE Acc% |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in stats["epoch_curve"]:
         lines.append(
             f"| {row['epoch']} | {row['steps']} | {row['train_loss']:.4f} | "
-            f"{row['loss']:.4f} | {row['pos_loss']:.4f} | {row['none_loss']:.4f} |"
+            f"{row['loss']:.4f} | {row['pos_loss']:.4f} | {row['none_loss']:.4f} | "
+            f"{100*row.get('pos_speak_rate', 0.0):.1f}% | {100*row.get('none_acc', 0.0):.1f}% |"
         )
     lines.extend(["", "## Held-Out Real Turns (Untrained Base vs. Distilled SFT)", ""])
     for i, r in enumerate(eval_rows, start=1):

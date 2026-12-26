@@ -16,6 +16,7 @@ from limbic_lab.distill import (
     distill_transcript_episodes,
     distill_whole_sessions,
     generate_adversarial_nones,
+    read_memory_cards,
     read_sft_examples,
     write_jsonl,
 )
@@ -248,6 +249,7 @@ def _cmd_absorb(args: argparse.Namespace) -> None:
             num_layers=args.lora_layers,
             rank=args.lora_rank,
             scale=args.lora_scale,
+            dropout=args.lora_dropout,
         ),
         prompt_mode=args.prompt_mode,
         max_context_turns=args.max_context_turns,
@@ -278,66 +280,79 @@ def _cmd_distill(args: argparse.Namespace) -> None:
 
     cards = []
     natural_nones = []
+    adv_nones = []
 
-    if args.docs_dir:
-        doc_cards = distill_docs_dir(
-            docs_dir=Path(args.docs_dir).expanduser(),
+    if args.rebuild_from:
+        src_dir = Path(args.rebuild_from).expanduser()
+        cards = read_memory_cards(src_dir / "memory_bank.jsonl")
+        for split_name in ("sft_train.jsonl", "sft_val.jsonl"):
+            p = src_dir / split_name
+            if p.exists():
+                for ex in read_sft_examples(p):
+                    if ex.kind == "natural_none":
+                        natural_nones.append(ex)
+                    elif ex.kind == "adversarial_none":
+                        adv_nones.append(ex)
+    else:
+        if args.docs_dir:
+            doc_cards = distill_docs_dir(
+                docs_dir=Path(args.docs_dir).expanduser(),
+                llm_url=args.judge_url,
+                llm_model=args.judge_model,
+                llm_api_key=args.judge_api_key,
+                max_chunks=args.max_doc_chunks,
+                workers=args.workers,
+            )
+            cards.extend(doc_cards)
+
+        if args.train_episodes or not args.docs_only:
+            if args.train_episodes:
+                train_eps = read_episodes_jsonl(Path(args.train_episodes).expanduser())
+            else:
+                train_eps, _ = load_split(data_dir)
+            if args.session_mode:
+                tr_cards, nat_nones = distill_whole_sessions(
+                    episodes=train_eps,
+                    llm_url=args.judge_url,
+                    llm_model=args.judge_model,
+                    llm_api_key=args.judge_api_key,
+                    max_sessions=args.max_sessions,
+                    workers=args.workers,
+                )
+            else:
+                selected = select_diverse_turns(
+                    train_eps,
+                    max_turns_per_session=args.max_turns_per_session,
+                    max_total=args.max_transcript_turns,
+                    from_end=True,
+                )
+                tr_cards, nat_nones = distill_transcript_episodes(
+                    episodes=selected,
+                    llm_url=args.judge_url,
+                    llm_model=args.judge_model,
+                    llm_api_key=args.judge_api_key,
+                    workers=args.workers,
+                    max_context_turns=args.max_context_turns,
+                    max_context_chars=args.max_context_chars,
+                )
+            cards.extend(tr_cards)
+            natural_nones.extend(nat_nones)
+
+        domains = [c.domain for c in cards]
+        pos_est = sum(len(c.cues) for c in cards)
+        adv_target = args.adversarial_nones
+        if adv_target < 0:
+            desired_total_nones = int(round(pos_est * args.none_fraction / max(1.0 - args.none_fraction, 0.05)))
+            adv_target = max(25, desired_total_nones - len(natural_nones) + 50, desired_total_nones // 2 + 25)
+
+        adv_nones = generate_adversarial_nones(
+            domains=domains,
+            target_count=adv_target,
             llm_url=args.judge_url,
             llm_model=args.judge_model,
             llm_api_key=args.judge_api_key,
-            max_chunks=args.max_doc_chunks,
-            workers=args.workers,
+            workers=min(4, args.workers),
         )
-        cards.extend(doc_cards)
-
-    if args.train_episodes or not args.docs_only:
-        if args.train_episodes:
-            train_eps = read_episodes_jsonl(Path(args.train_episodes).expanduser())
-        else:
-            train_eps, _ = load_split(data_dir)
-        if args.session_mode:
-            tr_cards, nat_nones = distill_whole_sessions(
-                episodes=train_eps,
-                llm_url=args.judge_url,
-                llm_model=args.judge_model,
-                llm_api_key=args.judge_api_key,
-                max_sessions=args.max_sessions,
-                workers=args.workers,
-            )
-        else:
-            selected = select_diverse_turns(
-                train_eps,
-                max_turns_per_session=args.max_turns_per_session,
-                max_total=args.max_transcript_turns,
-                from_end=True,
-            )
-            tr_cards, nat_nones = distill_transcript_episodes(
-                episodes=selected,
-                llm_url=args.judge_url,
-                llm_model=args.judge_model,
-                llm_api_key=args.judge_api_key,
-                workers=args.workers,
-                max_context_turns=args.max_context_turns,
-                max_context_chars=args.max_context_chars,
-            )
-        cards.extend(tr_cards)
-        natural_nones.extend(nat_nones)
-
-    domains = [c.domain for c in cards]
-    pos_est = sum(len(c.cues) for c in cards)
-    adv_target = args.adversarial_nones
-    if adv_target < 0:
-        desired_total_nones = int(round(pos_est * args.none_fraction / max(1.0 - args.none_fraction, 0.05)))
-        adv_target = max(25, desired_total_nones - len(natural_nones) + 50, desired_total_nones // 2 + 25)
-
-    adv_nones = generate_adversarial_nones(
-        domains=domains,
-        target_count=adv_target,
-        llm_url=args.judge_url,
-        llm_model=args.judge_model,
-        llm_api_key=args.judge_api_key,
-        workers=min(4, args.workers),
-    )
 
     train_ex, val_ex, stats = build_sft_dataset(
         cards=cards,
@@ -345,6 +360,10 @@ def _cmd_distill(args: argparse.Namespace) -> None:
         adversarial_nones=adv_nones,
         target_none_fraction=args.none_fraction,
         val_fraction=args.val_fraction,
+        split_mode=args.split_mode,
+        max_val_positives=args.max_val_positives,
+        exclude_none_pattern=args.exclude_none_pattern,
+        balance_context=not args.no_balance_context,
         seed=args.seed,
     )
 
@@ -386,6 +405,7 @@ def _cmd_sft(args: argparse.Namespace) -> None:
             num_layers=args.lora_layers,
             rank=args.lora_rank,
             scale=args.lora_scale,
+            dropout=args.lora_dropout,
         ),
         prompt_mode=args.prompt_mode,
         max_context_turns=args.max_context_turns,
@@ -500,6 +520,7 @@ def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--lora-layers", type=int, default=16)
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lora-scale", type=float, default=16.0)
+    parser.add_argument("--lora-dropout", type=float, default=0.0)
     parser.add_argument("--lr", type=float, default=5e-6)
     parser.add_argument("--beta", type=float, default=2.0)
     parser.add_argument("--nll-weight", type=float, default=0.2)
@@ -575,6 +596,7 @@ def main() -> None:
     p_abs.set_defaults(func=_cmd_absorb)
 
     p_dis = sub.add_parser("distill")
+    p_dis.add_argument("--rebuild-from", default="", help="Rebuild SFT splits from an existing distilled dir without re-calling the LLM")
     p_dis.add_argument("--docs-dir", default="")
     p_dis.add_argument("--docs-only", action="store_true")
     p_dis.add_argument("--max-doc-chunks", type=int, default=0)
@@ -585,9 +607,13 @@ def main() -> None:
     p_dis.add_argument("--max-transcript-turns", type=int, default=600)
     p_dis.add_argument("--max-context-turns", type=int, default=2)
     p_dis.add_argument("--max-context-chars", type=int, default=1200)
-    p_dis.add_argument("--none-fraction", type=float, default=0.35)
+    p_dis.add_argument("--none-fraction", type=float, default=0.22)
     p_dis.add_argument("--adversarial-nones", type=int, default=-1)
     p_dis.add_argument("--val-fraction", type=float, default=0.08)
+    p_dis.add_argument("--split-mode", choices=["per_card_cue", "by_card"], default="per_card_cue")
+    p_dis.add_argument("--max-val-positives", type=int, default=600)
+    p_dis.add_argument("--exclude-none-pattern", default="")
+    p_dis.add_argument("--no-balance-context", action="store_true")
     p_dis.add_argument("--workers", type=int, default=6)
     p_dis.add_argument("--seed", type=int, default=42)
     p_dis.add_argument("--out-dir", default="")

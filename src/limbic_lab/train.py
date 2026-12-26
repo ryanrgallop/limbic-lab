@@ -94,12 +94,12 @@ def lora_disabled(model: nn.Module) -> Iterator[None]:
             module.scale = orig_scale
 
 
-def completion_logprob(
+def completion_nll_sum(
     model: nn.Module,
     prompt_ids: list[int],
     completion_ids: list[int],
 ) -> tuple[mx.array, mx.array]:
-    """Returns length-normalized (mean_logprob, mean_nll) strictly over completion tokens."""
+    """Returns (sum_nll, token0_logits) strictly over completion tokens."""
     if not completion_ids:
         zero = mx.array(0.0, dtype=mx.float32)
         return zero, zero
@@ -116,8 +116,21 @@ def completion_logprob(
 
     log_probs = comp_logits - mx.logsumexp(comp_logits, axis=-1, keepdims=True)
     chosen_lp = mx.take_along_axis(log_probs, comp_targets[:, None], axis=-1).squeeze(-1)
-    mean_lp = mx.mean(chosen_lp)
-    return mean_lp, -mean_lp
+    return -mx.sum(chosen_lp), comp_logits[0]
+
+
+def completion_logprob(
+    model: nn.Module,
+    prompt_ids: list[int],
+    completion_ids: list[int],
+) -> tuple[mx.array, mx.array]:
+    """Returns length-normalized (mean_logprob, mean_nll) strictly over completion tokens."""
+    if not completion_ids:
+        zero = mx.array(0.0, dtype=mx.float32)
+        return zero, zero
+    sum_nll, _ = completion_nll_sum(model, prompt_ids, completion_ids)
+    mean_nll = sum_nll / float(len(completion_ids))
+    return -mean_nll, mean_nll
 
 
 def _clip_grads(grads: dict, max_norm: float) -> dict:

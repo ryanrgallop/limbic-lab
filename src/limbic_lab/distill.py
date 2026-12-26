@@ -822,11 +822,21 @@ def build_sft_dataset(
     cards: list[MemoryCard],
     natural_nones: list[SFTExample],
     adversarial_nones: list[SFTExample],
-    target_none_fraction: float = 0.35,
+    target_none_fraction: float = 0.22,
     val_fraction: float = 0.08,
+    split_mode: str = "per_card_cue",
+    max_val_positives: int = 600,
+    exclude_none_pattern: str = "",
+    balance_context: bool = True,
     seed: int = 42,
 ) -> tuple[list[SFTExample], list[SFTExample], dict]:
-    """Expands memory cards + balanced NONEs into card-grouped train/val SFT splits."""
+    """Expands memory cards + balanced NONEs into train/val SFT splits.
+
+    split_mode='per_card_cue' holds out 1 unseen cue from multi-cue cards so validation tracks
+    recall generalization to new phrasings of trained memories (rather than unseen-card perplexity).
+    balance_context=True matches the has_context rate of NONEs to positive memories so presence of
+    prior turns cannot act as a shortcut for predicting NONE.
+    """
     rng = random.Random(seed)
     positives: list[SFTExample] = []
     seen_pos: set[tuple[str, str]] = set()
@@ -849,14 +859,25 @@ def build_sft_dataset(
                 )
             )
 
-    n_pos = len(positives)
-    desired_nones = int(round(n_pos * target_none_fraction / max(1.0 - target_none_fraction, 0.05)))
+    excl_re = re.compile(exclude_none_pattern, re.IGNORECASE) if exclude_none_pattern else None
 
-    # Mix natural transcript NONEs and adversarial near-miss NONEs evenly up to desired_nones.
-    nat_pool = list(natural_nones)
-    adv_pool = list(adversarial_nones)
+    def _keep_none(ex: SFTExample) -> bool:
+        if excl_re is None:
+            return True
+        if excl_re.search(ex.query):
+            return False
+        for t in ex.context_turns:
+            if excl_re.search(t.content):
+                return False
+        return True
+
+    nat_pool = [ex for ex in natural_nones if _keep_none(ex)]
+    adv_pool = [ex for ex in adversarial_nones if _keep_none(ex)]
     rng.shuffle(nat_pool)
     rng.shuffle(adv_pool)
+
+    n_pos = len(positives)
+    desired_nones = int(round(n_pos * target_none_fraction / max(1.0 - target_none_fraction, 0.05)))
 
     half = desired_nones // 2
     picked_nat = nat_pool[:half]
@@ -868,33 +889,68 @@ def build_sft_dataset(
         elif len(adv_pool) > len(picked_adv):
             picked_adv.extend(adv_pool[len(picked_adv) : len(picked_adv) + remaining])
 
-    nones = picked_nat + picked_adv
+    nones = list(picked_nat) + list(picked_adv)
 
-    # Group by card_id so cue variations of the same memory never cross train/val.
+    if balance_context and positives and nones:
+        pos_ctx_frac = sum(1 for x in positives if x.context_turns) / len(positives)
+        max_none_ctx = int(round(len(nones) * pos_ctx_frac))
+        ctx_indices = [i for i, x in enumerate(nones) if x.context_turns]
+        if len(ctx_indices) > max_none_ctx:
+            rng.shuffle(ctx_indices)
+            for drop_i in ctx_indices[max_none_ctx:]:
+                ex = nones[drop_i]
+                nones[drop_i] = SFTExample(
+                    example_id=ex.example_id,
+                    card_id=ex.card_id,
+                    kind=ex.kind,
+                    context_turns=[],
+                    query=ex.query,
+                    target=ex.target,
+                    source=ex.source,
+                )
+
     pos_groups: dict[str, list[SFTExample]] = {}
     for ex in positives:
         pos_groups.setdefault(ex.card_id, []).append(ex)
-    pos_card_ids = list(pos_groups.keys())
-    rng.shuffle(pos_card_ids)
-    n_val_pos_cards = max(1, int(round(len(pos_card_ids) * val_fraction))) if len(pos_card_ids) > 1 else 0
-    val_pos_ids = set(pos_card_ids[:n_val_pos_cards])
+
+    train_pos: list[SFTExample] = []
+    val_pos: list[SFTExample] = []
+
+    if split_mode == "per_card_cue":
+        multi_cards = [cid for cid, grp in pos_groups.items() if len(grp) >= 2]
+        rng.shuffle(multi_cards)
+        val_cap = max_val_positives if max_val_positives > 0 else len(multi_cards)
+        val_selected_cards = set(multi_cards[:val_cap])
+        for cid, grp in pos_groups.items():
+            shuffled = list(grp)
+            rng.shuffle(shuffled)
+            if cid in val_selected_cards:
+                val_pos.append(shuffled[0])
+                train_pos.extend(shuffled[1:])
+            else:
+                train_pos.extend(shuffled)
+    else:
+        pos_card_ids = list(pos_groups.keys())
+        rng.shuffle(pos_card_ids)
+        n_val_pos_cards = max(1, int(round(len(pos_card_ids) * val_fraction))) if len(pos_card_ids) > 1 else 0
+        val_pos_ids = set(pos_card_ids[:n_val_pos_cards])
+        for cid, grp in pos_groups.items():
+            if cid in val_pos_ids:
+                val_pos.extend(grp)
+            else:
+                train_pos.extend(grp)
 
     rng.shuffle(nones)
-    n_val_nones = max(1, int(round(len(nones) * val_fraction))) if len(nones) > 1 else 0
+    desired_val_nones = int(round(len(val_pos) * target_none_fraction / max(1.0 - target_none_fraction, 0.05)))
+    n_val_nones = min(len(nones) // 2, desired_val_nones) if nones else 0
 
-    train_examples: list[SFTExample] = []
-    val_examples: list[SFTExample] = []
-    for cid, grp in pos_groups.items():
-        if cid in val_pos_ids:
-            val_examples.extend(grp)
-        else:
-            train_examples.extend(grp)
-    val_examples.extend(nones[:n_val_nones])
-    train_examples.extend(nones[n_val_nones:])
-
+    val_examples = list(val_pos) + list(nones[:n_val_nones])
+    train_examples = list(train_pos) + list(nones[n_val_nones:])
     rng.shuffle(train_examples)
     rng.shuffle(val_examples)
 
+    tr_pos = [x for x in train_examples if x.target != "NONE"]
+    tr_none = [x for x in train_examples if x.target == "NONE"]
     stats = {
         "memory_cards": len(cards),
         "positive_examples": len(positives),
@@ -902,13 +958,17 @@ def build_sft_dataset(
         "adversarial_nones_used": len(picked_adv),
         "train_total": len(train_examples),
         "val_total": len(val_examples),
-        "train_none_fraction": round(
-            sum(1 for x in train_examples if x.target == "NONE") / max(len(train_examples), 1),
-            3,
-        ),
+        "split_mode": split_mode,
+        "train_none_fraction": round(len(tr_none) / max(len(train_examples), 1), 3),
         "val_none_fraction": round(
             sum(1 for x in val_examples if x.target == "NONE") / max(len(val_examples), 1),
             3,
+        ),
+        "train_pos_ctx_fraction": round(
+            sum(1 for x in tr_pos if x.context_turns) / max(len(tr_pos), 1), 3
+        ),
+        "train_none_ctx_fraction": round(
+            sum(1 for x in tr_none if x.context_turns) / max(len(tr_none), 1), 3
         ),
     }
     return train_examples, val_examples, stats
