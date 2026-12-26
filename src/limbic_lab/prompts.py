@@ -17,18 +17,7 @@ SIDECAR_SYSTEM_PROMPT = (
     "Otherwise emit 1 or 2 terse plain lines (no greeting, no filler, no answering the request)."
 )
 
-BASE_FEW_SHOT_PREFIX = (
-    "Task: Surface only unstated cross-session memory (habits, existing setup, recurring pitfalls) "
-    "that is NOT already in the prompt. Never summarize the prompt. If nothing unstated applies, output NONE.\n\n"
-    "Recent context:\n(new session)\n"
-    "New user message: Can you install a local transcription tool for this video editor?\n"
-    "Hunch:\n"
-    "- User already runs local ASR/transcription models on this machine; avoid pushing a duplicate Whisper setup.\n\n"
-    "Recent context:\n(new session)\n"
-    "New user message: What is 17 * 24?\n"
-    "Hunch:\n"
-    "NONE\n\n"
-)
+BASE_ZERO_SHOT_HEADER = "[Associative Memory Readout]\n"
 
 JUDGE_SYSTEM_PROMPT = (
     "You are a stateless, strictly objective training-data gate for an associative memory sidecar.\n"
@@ -109,7 +98,12 @@ def format_sidecar_prompt(
         "Hunch (unstated cross-session memory only, or NONE):"
     )
     if mode == "base":
-        return BASE_FEW_SHOT_PREFIX + user_payload + "\n"
+        return (
+            f"{BASE_ZERO_SHOT_HEADER}"
+            f"Recent context:\n{ctx_block}\n\n"
+            f"New user message:\n{query.strip()}\n\n"
+            "Hunch:\n"
+        )
 
     if tokenizer is not None and getattr(tokenizer, "chat_template", None):
         messages = [
@@ -140,18 +134,18 @@ def format_sidecar_prompt(
 
 
 def reformat_prompt_for_base(prompt: str) -> str:
-    """Converts an instruct-templated sidecar prompt into plain base-model completion format."""
-    if prompt.startswith(BASE_FEW_SHOT_PREFIX):
+    """Converts an instruct-templated sidecar prompt into clean zero-shot base completion format."""
+    if prompt.startswith(BASE_ZERO_SHOT_HEADER):
         return prompt
     start = prompt.find("Recent context:\n")
     if start == -1:
-        return BASE_FEW_SHOT_PREFIX + prompt.strip() + "\n"
+        return BASE_ZERO_SHOT_HEADER + prompt.strip() + "\n\nHunch:\n"
     body = prompt[start:]
-    for end_marker in ("<turn|>", "<end_of_turn>", "<|eot_id|>", "<|im_end|>"):
+    for end_marker in ("\n\nHunch", "<turn|>", "<end_of_turn>", "<|eot_id|>", "<|im_end|>"):
         cut = body.find(end_marker)
         if cut != -1:
             body = body[:cut]
-    return BASE_FEW_SHOT_PREFIX + body.strip() + "\n"
+    return f"{BASE_ZERO_SHOT_HEADER}{body.strip()}\n\nHunch:\n"
 
 
 def build_judge_messages(

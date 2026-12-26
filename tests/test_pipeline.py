@@ -21,7 +21,7 @@ from limbic_lab.extract import (
     split_sessions_chronologically,
 )
 from limbic_lab.judge import parse_judge_json, sanitize_judge_text
-from limbic_lab.prompts import BASE_FEW_SHOT_PREFIX, reformat_prompt_for_base
+from limbic_lab.prompts import BASE_ZERO_SHOT_HEADER, reformat_prompt_for_base
 from limbic_lab.replay import _should_accept_silence, select_diverse_turns
 from limbic_lab.schema import ContextTurn, PreferencePair, TurnEpisode
 from limbic_lab.train import (
@@ -439,7 +439,9 @@ def test_absorb_formatting_and_chunking() -> None:
         "Hunch (unstated cross-session memory only, or NONE):<turn|>\n<|turn>model\n"
     )
     base_prompt = reformat_prompt_for_base(inst_prompt)
-    assert base_prompt.startswith(BASE_FEW_SHOT_PREFIX)
+    assert base_prompt.startswith(BASE_ZERO_SHOT_HEADER)
     assert "<|turn>" not in base_prompt
+    assert "Whisper" not in base_prompt
+    assert base_prompt.endswith("\n\nHunch:\n")
     assert "New user message:\nhi" in base_prompt
 
