@@ -106,12 +106,12 @@ def completion_logprob(
 
     full_ids = prompt_ids + completion_ids
     tokens = mx.array(full_ids, dtype=mx.int32)[None, :]
-    logits = model(tokens[:, :-1])[0].astype(mx.float32)
+    raw_logits = model(tokens[:, :-1])[0]
     targets = tokens[0, 1:]
 
     start = max(len(prompt_ids) - 1, 0)
     end = start + len(completion_ids)
-    comp_logits = logits[start:end]
+    comp_logits = raw_logits[start:end].astype(mx.float32)
     comp_targets = targets[start:end]
 
     log_probs = comp_logits - mx.logsumexp(comp_logits, axis=-1, keepdims=True)

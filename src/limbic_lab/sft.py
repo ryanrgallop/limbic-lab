@@ -88,7 +88,7 @@ def evaluate_sft_examples(
     all_nll: list[float] = []
     pos_nll: list[float] = []
     none_nll: list[float] = []
-    for p_ids, t_ids, is_none in encoded:
+    for idx, (p_ids, t_ids, is_none) in enumerate(encoded):
         _, nll = completion_logprob(model, p_ids, t_ids)
         mx.eval(nll)
         val = float(nll.item())
@@ -97,6 +97,8 @@ def evaluate_sft_examples(
             none_nll.append(val)
         else:
             pos_nll.append(val)
+        if (idx + 1) % 8 == 0:
+            mx.clear_cache()
     mx.clear_cache()
     return {
         "count": len(all_nll),
@@ -177,6 +179,8 @@ def run_sft_training(
         step_events_path.unlink()
 
     def _run_body() -> dict:
+        # Cap MLX Metal allocator cache so variable-length sequences cannot fragment into OOM.
+        mx.set_cache_limit(4 * 1024 * 1024 * 1024)
         t0 = time.perf_counter()
         val0 = evaluate_sft_examples(sidecar.model, val_encoded)
         epoch_curve.append({"epoch": 0, "steps": 0, "train_loss": 0.0, **val0})
