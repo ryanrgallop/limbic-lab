@@ -32,7 +32,8 @@ class SFTConfig:
     warmup_fraction: float = 0.05
     grad_clip_norm: float = 1.0
     max_seq_tokens: int = 1024
-    max_hunch_tokens: int = 96
+    max_hunch_tokens: int = 220
+    eval_epochs: tuple[int, ...] = ()
     seed: int = 42
 
 
@@ -244,42 +245,78 @@ def run_sft_training(
         elapsed_train = time.perf_counter() - t0
 
         # Reload best-val adapter weights directly into the existing LoRA modules.
+        def _eval_adapter(adapter_path: Path, include_base: bool) -> tuple[list[dict], float]:
+            weights = mx.load(str(adapter_path / "adapters.safetensors"))
+            sidecar.model.load_weights(list(weights.items()), strict=False)
+            mx.eval(sidecar.model.parameters())
+            sidecar.model.eval()
+            rows: list[dict] = []
+            latencies: list[float] = []
+            for ep in eval_episodes:
+                prompt = sidecar.format_prompt(ep.context_turns, ep.query)
+                base_hunch = (
+                    sidecar.generate_hunch(
+                        prompt=prompt,
+                        max_tokens=cfg.max_hunch_tokens,
+                        temperature=0.0,
+                        use_base_only=True,
+                    )
+                    if include_base
+                    else ""
+                )
+                th = time.perf_counter()
+                trained_hunch = sidecar.generate_hunch(
+                    prompt=prompt,
+                    max_tokens=cfg.max_hunch_tokens,
+                    temperature=0.0,
+                    use_base_only=False,
+                )
+                latencies.append(time.perf_counter() - th)
+                rows.append(
+                    {
+                        "session_id": ep.session_id,
+                        "turn_index": ep.turn_index,
+                        "context_chars": len(render_context(ep.context_turns, sidecar.max_context_turns, sidecar.max_context_chars))
+                        if ep.context_turns
+                        else 0,
+                        "query": ep.query,
+                        "base_hunch": base_hunch,
+                        "trained_hunch": trained_hunch,
+                        "actual_followup": ep.user_followup,
+                    }
+                )
+            avg_lat = sum(latencies) / max(len(latencies), 1)
+            return rows, avg_lat
+
+        eval_rows, avg_hunch_s = _eval_adapter(best_adapter_dir, include_base=True)
+
+        extra_epoch_evals: dict[str, dict] = {}
+        for extra_ep in cfg.eval_epochs:
+            ep_dir = epochs_dir / f"epoch_{extra_ep}"
+            if ep_dir.exists() and extra_ep != best_epoch:
+                ex_rows, ex_lat = _eval_adapter(ep_dir, include_base=False)
+                for r, base_r in zip(ex_rows, eval_rows):
+                    r["base_hunch"] = base_r["base_hunch"]
+                ex_none = sum(1 for r in ex_rows if r["trained_hunch"].strip().upper().rstrip(".") == "NONE")
+                (out_dir / f"sft_comparison_epoch_{extra_ep}.json").write_text(
+                    json.dumps(
+                        {"stats": {"epoch": extra_ep, "avg_hunch_s": round(ex_lat, 3), "trained_none_count": ex_none}, "eval": ex_rows},
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                extra_epoch_evals[str(extra_ep)] = {
+                    "avg_hunch_s": round(ex_lat, 3),
+                    "trained_none_count": ex_none,
+                }
+
+        # Leave best adapter loaded at exit.
         best_weights = mx.load(str(best_adapter_dir / "adapters.safetensors"))
         sidecar.model.load_weights(list(best_weights.items()), strict=False)
         mx.eval(sidecar.model.parameters())
         sidecar.model.eval()
-
-        eval_rows: list[dict] = []
-        hunch_latencies: list[float] = []
-        for ep in eval_episodes:
-            prompt = sidecar.format_prompt(ep.context_turns, ep.query)
-            base_hunch = sidecar.generate_hunch(
-                prompt=prompt,
-                max_tokens=cfg.max_hunch_tokens,
-                temperature=0.0,
-                use_base_only=True,
-            )
-            th = time.perf_counter()
-            trained_hunch = sidecar.generate_hunch(
-                prompt=prompt,
-                max_tokens=cfg.max_hunch_tokens,
-                temperature=0.0,
-                use_base_only=False,
-            )
-            hunch_latencies.append(time.perf_counter() - th)
-            eval_rows.append(
-                {
-                    "session_id": ep.session_id,
-                    "turn_index": ep.turn_index,
-                    "context_chars": len(render_context(ep.context_turns, sidecar.max_context_turns, sidecar.max_context_chars))
-                    if ep.context_turns
-                    else 0,
-                    "query": ep.query,
-                    "base_hunch": base_hunch,
-                    "trained_hunch": trained_hunch,
-                    "actual_followup": ep.user_followup,
-                }
-            )
 
         base_none = sum(1 for r in eval_rows if r["base_hunch"].strip().upper().rstrip(".") == "NONE")
         trained_none = sum(1 for r in eval_rows if r["trained_hunch"].strip().upper().rstrip(".") == "NONE")
@@ -296,10 +333,11 @@ def run_sft_training(
             "total_steps": global_step,
             "train_elapsed_s": round(elapsed_train, 1),
             "avg_step_s": round(sum(step_latencies) / max(len(step_latencies), 1), 3),
-            "avg_hunch_s": round(sum(hunch_latencies) / max(len(hunch_latencies), 1), 3),
+            "avg_hunch_s": round(avg_hunch_s, 3),
             "eval_turns": len(eval_rows),
             "base_none_count": base_none,
             "trained_none_count": trained_none,
+            "extra_epoch_evals": extra_epoch_evals,
             "epoch_curve": epoch_curve,
         }
 

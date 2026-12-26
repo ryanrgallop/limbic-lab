@@ -14,6 +14,7 @@ from limbic_lab.distill import (
     build_sft_dataset,
     distill_docs_dir,
     distill_transcript_episodes,
+    distill_whole_sessions,
     generate_adversarial_nones,
     read_sft_examples,
     write_jsonl,
@@ -294,21 +295,31 @@ def _cmd_distill(args: argparse.Namespace) -> None:
             train_eps = read_episodes_jsonl(Path(args.train_episodes).expanduser())
         else:
             train_eps, _ = load_split(data_dir)
-        selected = select_diverse_turns(
-            train_eps,
-            max_turns_per_session=args.max_turns_per_session,
-            max_total=args.max_transcript_turns,
-            from_end=True,
-        )
-        tr_cards, nat_nones = distill_transcript_episodes(
-            episodes=selected,
-            llm_url=args.judge_url,
-            llm_model=args.judge_model,
-            llm_api_key=args.judge_api_key,
-            workers=args.workers,
-            max_context_turns=args.max_context_turns,
-            max_context_chars=args.max_context_chars,
-        )
+        if args.session_mode:
+            tr_cards, nat_nones = distill_whole_sessions(
+                episodes=train_eps,
+                llm_url=args.judge_url,
+                llm_model=args.judge_model,
+                llm_api_key=args.judge_api_key,
+                max_sessions=args.max_sessions,
+                workers=args.workers,
+            )
+        else:
+            selected = select_diverse_turns(
+                train_eps,
+                max_turns_per_session=args.max_turns_per_session,
+                max_total=args.max_transcript_turns,
+                from_end=True,
+            )
+            tr_cards, nat_nones = distill_transcript_episodes(
+                episodes=selected,
+                llm_url=args.judge_url,
+                llm_model=args.judge_model,
+                llm_api_key=args.judge_api_key,
+                workers=args.workers,
+                max_context_turns=args.max_context_turns,
+                max_context_chars=args.max_context_chars,
+            )
         cards.extend(tr_cards)
         natural_nones.extend(nat_nones)
 
@@ -380,6 +391,9 @@ def _cmd_sft(args: argparse.Namespace) -> None:
         max_context_turns=args.max_context_turns,
         max_context_chars=args.max_context_chars,
     )
+    eval_epochs = tuple(
+        int(x.strip()) for x in args.eval_epochs.split(",") if x.strip()
+    ) if args.eval_epochs else ()
     lock_path = data_dir / ".mlx_train.lock" if not args.no_lock else None
     stats = run_sft_training(
         sidecar=sidecar,
@@ -395,6 +409,7 @@ def _cmd_sft(args: argparse.Namespace) -> None:
             warmup_fraction=args.warmup_fraction,
             max_seq_tokens=args.max_seq_tokens,
             max_hunch_tokens=args.max_hunch_tokens,
+            eval_epochs=eval_epochs,
             seed=args.seed,
         ),
         lock_path=lock_path,
@@ -564,6 +579,8 @@ def main() -> None:
     p_dis.add_argument("--docs-only", action="store_true")
     p_dis.add_argument("--max-doc-chunks", type=int, default=0)
     p_dis.add_argument("--train-episodes", default="")
+    p_dis.add_argument("--session-mode", action="store_true")
+    p_dis.add_argument("--max-sessions", type=int, default=0)
     p_dis.add_argument("--max-turns-per-session", type=int, default=2)
     p_dis.add_argument("--max-transcript-turns", type=int, default=600)
     p_dis.add_argument("--max-context-turns", type=int, default=2)
@@ -588,6 +605,7 @@ def main() -> None:
     p_sft.add_argument("--start-adapter", default="")
     p_sft.add_argument("--max-train-examples", type=int, default=0)
     p_sft.add_argument("--epochs", type=int, default=5)
+    p_sft.add_argument("--eval-epochs", default="", help="Comma-separated extra epoch numbers to evaluate on held-out turns")
     p_sft.add_argument("--grad-accum", type=int, default=8)
     p_sft.add_argument("--min-lr", type=float, default=3e-6)
     p_sft.add_argument("--warmup-fraction", type=float, default=0.05)

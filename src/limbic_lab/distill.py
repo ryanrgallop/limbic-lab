@@ -19,14 +19,18 @@ IMPORTANCE_CUE_COUNTS = {0: 0, 1: 2, 2: 5, 3: 9}
 
 DOC_DISTILL_SYSTEM_PROMPT = (
     "You distill reference documents into an associative memory bank for a small sidecar model "
-    "that fires a terse 1-2 line hunch BEFORE a main assistant answers a user's message.\n\n"
+    "that fires a rich, concrete memory note BEFORE a main assistant answers a user's message.\n\n"
     "Given a section of a document, extract 0 to 4 durable, high-value, concrete memories.\n"
     "STRICT QUALITY RULES:\n"
-    "- CONCRETE ONLY: Every hunch must carry specific, reusable facts, system relationships, "
-    "standing rules, real constraints, or concrete habits/workflows. NEVER write vague platitudes "
-    "like 'User has a local setup', 'User is a developer', or 'Check the docs first'.\n"
-    "- SKIP EPHEMERAL NOISE: Ignore one-off past log timestamps, resolved single-day incidents, "
-    "or transient metrics unless they represent a standing architectural rule or recurring pitfall.\n"
+    "- CONCRETE & TEXTURED: Every memory must carry real operational substance — exact system/project names, "
+    "how components interact, standing constraints/gotchas, and practical implications for how to handle "
+    "related requests. NEVER write vague platitudes like 'User has a local setup', 'User is a developer', "
+    "or 'Check the docs first'.\n"
+    "- DEPTH OVER STUBS: Write 2 to 4 dense plain sentences (~35 to 110 words) with real texture and nuance "
+    "(what the setup/rule is, why it matters or what breaks if ignored, and where to look first). "
+    "No markdown headers, no filler, no greeting.\n"
+    "- SKIP EPHEMERAL NOISE: Ignore one-off past log timestamps or resolved single-day incidents unless they "
+    "established a standing rule or recurring pitfall.\n"
     "- IMPORTANCE TIER (controls how many cue variations we train):\n"
     "    1 = useful niche detail (generate 2 cues)\n"
     "    2 = recurring operational fact, workflow, or standing preference (generate 5 cues)\n"
@@ -40,11 +44,41 @@ DOC_DISTILL_SYSTEM_PROMPT = (
     "  * ~20% short-context follow-ups: set 'context' to an actual 1-turn dialogue formatted as "
     "'User: <msg>\\nAssistant: <reply>' (NEVER third-person narration like 'User is doing X'); "
     "leave 'context' as empty string \"\" for the other ~80%.\n"
-    "- NEVER LEAK THE HUNCH INTO THE CUE: The hunch must be genuinely UNSTATED by the cue.\n"
-    "- Keep each hunch terse: 1 to 2 crisp plain lines (under 45 words total), no markdown headers, no bullet clutter.\n\n"
+    "- NEVER LEAK THE MEMORY INTO THE CUE: The memory must remain genuinely UNSTATED by the cue.\n\n"
     "Respond ONLY with a single JSON object:\n"
-    '{"memories": [{"domain": "short_tag", "importance": 1|2|3, "hunch": "1-2 crisp lines", '
+    '{"memories": [{"domain": "short_tag", "importance": 1|2|3, "hunch": "2-4 dense textured sentences", '
     '"cues": [{"context": "", "query": "messy realistic user message"}]}]}'
+)
+
+SESSION_DISTILL_SYSTEM_PROMPT = (
+    "You distill an ENTIRE past conversation session into nuanced, living associative memories "
+    "for a small sidecar model that fires BEFORE a main assistant answers future messages.\n\n"
+    "You are looking specifically for the concrete setup details AND subtle working habits, pushbacks, "
+    "decision criteria, aesthetic/engineering instincts, and hard-won lessons that are impractical to "
+    "capture in static bullet-point notes.\n\n"
+    "Read the whole session arc (especially mid- and late-session turns where the user pushes back, "
+    "chooses between tradeoffs, corrects the assistant, or clarifies how they actually work) and extract "
+    "0 to 4 durable, textured memories.\n"
+    "STRICT QUALITY RULES:\n"
+    "- TEXTURE & NUANCE: Write 2 to 4 dense plain sentences (~40 to 120 words) per memory. Capture not just "
+    "the bare fact, but the nuance: exact repos/hosts/tools involved, what tradeoff or pitfall surfaced, "
+    "how the user reacts or thinks about it, and what the main assistant should keep in mind next time.\n"
+    "- ZERO GENERIC PLATITUDES: Never output shallow lines like 'User prefers concrete answers' or "
+    "'User has a local setup'. If a session is routine or one-off with no durable lesson, return "
+    '{"memories": [], "routine_queries": ["up to 2 real queries from the session where NONE is appropriate"]}.\n'
+    "- IMPORTANCE TIER:\n"
+    "    1 = niche reusable detail or minor preference (generate 2 cues)\n"
+    "    2 = concrete workflow nuance, project architecture lesson, or clear habit (generate 5 cues)\n"
+    "    3 = major standing rule, recurring mental model, core stack detail, or strong preference (generate 8 cues)\n"
+    "- MESSY REALISTIC CUES: Write varied, casual, real-chat user messages (aliases, symptom-only queries, "
+    "implicit phrasing) that would trigger this memory in a future session without stating the memory itself. "
+    "Leave 'context' as \"\" for ~80% of cues; if non-empty, write actual 'User: ...\\nAssistant: ...' "
+    "dialogue (NEVER third-person narration).\n"
+    "- Also optionally include 0 to 2 'routine_queries' (real user queries from this session that needed "
+    "no cross-session memory, to use as natural NONE examples).\n\n"
+    "Respond ONLY with a single JSON object:\n"
+    '{"memories": [{"domain": "short_tag", "importance": 1|2|3, "hunch": "2-4 dense textured sentences", '
+    '"cues": [{"context": "", "query": "..."}]}], "routine_queries": ["..."]}'
 )
 
 TRANSCRIPT_DISTILL_SYSTEM_PROMPT = (
@@ -437,6 +471,149 @@ def distill_docs_dir(
         for item in work:
             cards_all.extend(_process(item))
     return cards_all
+
+
+def _render_session_transcript(
+    session_eps: list[TurnEpisode],
+    max_chars: int = 20000,
+) -> str:
+    """Renders a whole chronological session, keeping all user turns and condensed replies/tools."""
+    if not session_eps:
+        return ""
+    header = f"Session: {session_eps[0].session_id} | source: {session_eps[0].source} | turns: {len(session_eps)}\n"
+    n = len(session_eps)
+    per_reply_cap = max(250, min(1200, (max_chars - 2000) // max(n * 2, 1)))
+    blocks: list[str] = [header]
+    for ep in session_eps:
+        parts = [f"--- Turn {ep.turn_index} ---", f"User: {ep.query.strip()[:1200]}"]
+        if ep.tool_outcomes:
+            tool_snip = " | ".join(t.strip()[:220] for t in ep.tool_outcomes[:3])
+            parts.append(f"Tools: {tool_snip[:500]}")
+        if ep.assistant_reply.strip():
+            parts.append(f"Assistant: {ep.assistant_reply.strip()[:per_reply_cap]}")
+        blocks.append("\n".join(parts))
+    full = "\n\n".join(blocks)
+    if len(full) <= max_chars:
+        return full
+    # Preserve both opening context and late-session resolution/pushback.
+    head_len = max_chars // 3
+    tail_len = max_chars - head_len - 40
+    return full[:head_len] + "\n\n[... middle turns trimmed ...]\n\n" + full[-tail_len:]
+
+
+def distill_whole_sessions(
+    episodes: list[TurnEpisode],
+    llm_url: str,
+    llm_model: str,
+    llm_api_key: str = "not-needed",
+    max_sessions: int = 0,
+    workers: int = 6,
+) -> tuple[list[MemoryCard], list[SFTExample]]:
+    """Distills entire chronological sessions (1 call/session) to capture late-session nuances."""
+    by_session: dict[str, list[TurnEpisode]] = {}
+    session_order: list[str] = []
+    for ep in episodes:
+        if ep.session_id not in by_session:
+            by_session[ep.session_id] = []
+            session_order.append(ep.session_id)
+        by_session[ep.session_id].append(ep)
+
+    for sid in session_order:
+        by_session[sid].sort(key=lambda e: e.turn_index)
+
+    if max_sessions > 0:
+        session_order = session_order[-max_sessions:]
+
+    session_groups = [by_session[sid] for sid in session_order]
+
+    def _process(sess_eps: list[TurnEpisode]) -> tuple[list[MemoryCard], list[SFTExample]]:
+        sid = sess_eps[0].session_id
+        src = sess_eps[0].source
+        rendered = _render_session_transcript(sess_eps)
+        messages = [
+            {"role": "system", "content": SESSION_DISTILL_SYSTEM_PROMPT},
+            {"role": "user", "content": rendered},
+        ]
+        raw = _call_chat_llm(llm_url, llm_model, llm_api_key, messages, temperature=0.35, timeout=240.0)
+        parsed = _parse_json_object(raw)
+        if not parsed:
+            return [], []
+
+        out_cards: list[MemoryCard] = []
+        for entry in parsed.get("memories") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                imp = int(entry.get("importance", 0))
+            except (TypeError, ValueError):
+                imp = 0
+            imp = max(0, min(3, imp))
+            if imp == 0:
+                continue
+            hunch = str(entry.get("hunch") or "").strip()
+            if _is_too_generic(hunch):
+                continue
+            domain = str(entry.get("domain") or "general").strip()[:40]
+            target_n = min(8, IMPORTANCE_CUE_COUNTS[imp])
+            cues: list[MemoryCue] = []
+            seen_q: set[str] = set()
+            for c in entry.get("cues") or []:
+                if not isinstance(c, dict):
+                    continue
+                q = str(c.get("query") or "").strip()
+                ctx = str(c.get("context") or "").strip()
+                if len(q) < 6:
+                    continue
+                key = q.lower()
+                if key in seen_q:
+                    continue
+                seen_q.add(key)
+                cues.append(MemoryCue(context=ctx, query=q))
+                if len(cues) >= target_n:
+                    break
+            if not cues:
+                continue
+            out_cards.append(
+                MemoryCard(
+                    card_id=_hash_id("sess", f"{sid}|{hunch}"),
+                    source=f"session:{src}:{sid}",
+                    domain=domain,
+                    importance=imp,
+                    hunch=hunch,
+                    cues=cues,
+                )
+            )
+
+        out_nones: list[SFTExample] = []
+        for idx, rq in enumerate((parsed.get("routine_queries") or [])[:2]):
+            q = str(rq or "").strip()
+            if len(q) >= 8:
+                out_nones.append(
+                    SFTExample(
+                        example_id=_hash_id("snat", f"{sid}:{idx}:{q}"),
+                        card_id=_hash_id("scard", f"{sid}:{idx}"),
+                        kind="natural_none",
+                        context_turns=[],
+                        query=q,
+                        target="NONE",
+                        source=f"session:{src}:{sid}",
+                    )
+                )
+        return out_cards, out_nones
+
+    all_cards: list[MemoryCard] = []
+    all_nones: list[SFTExample] = []
+    if workers > 1 and len(session_groups) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for c_list, n_list in pool.map(_process, session_groups):
+                all_cards.extend(c_list)
+                all_nones.extend(n_list)
+    else:
+        for grp in session_groups:
+            c_list, n_list = _process(grp)
+            all_cards.extend(c_list)
+            all_nones.extend(n_list)
+    return all_cards, all_nones
 
 
 def distill_transcript_episodes(
