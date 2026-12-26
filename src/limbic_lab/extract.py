@@ -279,6 +279,124 @@ def extract_omb_sqlite_sessions(
     return sessions
 
 
+def _extract_claude_text(content) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                txt = str(item.get("text", "")).strip()
+                if txt:
+                    parts.append(txt)
+        return "\n\n".join(parts).strip()
+    return ""
+
+
+def _parse_claude_code_file(
+    path: Path,
+    drop_empty_assistant: bool = True,
+) -> list[TurnEpisode]:
+    turn_buckets: list[dict] = []
+    current: dict | None = None
+    session_id = f"claude:{path.stem}"
+
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            if ev.get("isSidechain") or ev.get("isMeta"):
+                continue
+            if ev.get("sessionId"):
+                session_id = f"claude:{ev['sessionId']}"
+
+            ev_type = ev.get("type")
+            msg = ev.get("message")
+            if not isinstance(msg, dict):
+                continue
+
+            if ev_type == "user":
+                text = _extract_claude_text(msg.get("content"))
+                if not text:
+                    continue
+                if current is not None:
+                    turn_buckets.append(current)
+                current = {
+                    "query": text,
+                    "created_at": str(ev.get("timestamp", "")),
+                    "assistant_parts": [],
+                    "tool_outcomes": [],
+                }
+            elif ev_type == "assistant" and current is not None:
+                text = _extract_claude_text(msg.get("content"))
+                if text:
+                    current["assistant_parts"].append(text)
+
+    if current is not None:
+        turn_buckets.append(current)
+
+    episodes: list[TurnEpisode] = []
+    history: list[ContextTurn] = []
+    for idx, bucket in enumerate(turn_buckets):
+        assistant_reply = "\n\n".join(bucket["assistant_parts"]).strip()
+        followup = turn_buckets[idx + 1]["query"] if idx + 1 < len(turn_buckets) else ""
+        keep = bool(assistant_reply) if drop_empty_assistant else bool(assistant_reply or followup)
+        if keep:
+            episodes.append(
+                TurnEpisode(
+                    session_id=session_id,
+                    turn_index=idx,
+                    created_at=bucket["created_at"],
+                    source="claude_code",
+                    context_turns=list(history),
+                    query=bucket["query"],
+                    assistant_reply=assistant_reply,
+                    tool_outcomes=[],
+                    user_followup=followup,
+                )
+            )
+        history.append(ContextTurn(role="user", content=bucket["query"]))
+        if assistant_reply:
+            history.append(ContextTurn(role="assistant", content=assistant_reply))
+
+    return episodes
+
+
+def extract_claude_code_sessions(
+    projects_dir: Path,
+    min_user_turns: int = 2,
+    max_sessions: int | None = None,
+    drop_empty_assistant: bool = True,
+    before_iso: str = "",
+) -> list[list[TurnEpisode]]:
+    cutoff_ts = _parse_iso_ts(before_iso) if before_iso else 0.0
+    candidates = sorted(
+        projects_dir.glob("*/*.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+    )
+    sessions: list[list[TurnEpisode]] = []
+    for path in candidates:
+        episodes = _parse_claude_code_file(path, drop_empty_assistant=drop_empty_assistant)
+        if len(episodes) < min_user_turns:
+            continue
+        if cutoff_ts > 0.0:
+            last_ts = max((_parse_iso_ts(e.created_at) for e in episodes), default=0.0)
+            if last_ts >= cutoff_ts:
+                continue
+        sessions.append(episodes)
+
+    sessions.sort(key=_session_sort_key)
+    if max_sessions is not None and max_sessions > 0:
+        sessions = sessions[-max_sessions:]
+    return sessions
+
+
 def extract_generic_jsonl(
     input_path: Path,
     min_user_turns: int = 2,

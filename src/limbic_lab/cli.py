@@ -12,6 +12,7 @@ from limbic_lab.absorb import AbsorbConfig, run_unsupervised_absorption
 from limbic_lab.consolidate import run_sleep_consolidation
 from limbic_lab.extract import (
     extract_antigravity_sessions,
+    extract_claude_code_sessions,
     extract_generic_jsonl,
     extract_omb_sqlite_sessions,
     merge_sessions_chronologically,
@@ -21,6 +22,7 @@ from limbic_lab.extract import (
 from limbic_lab.judge import OpenAIJudgeClient
 from limbic_lab.replay import load_split, run_offline_replay, select_diverse_turns
 from limbic_lab.schema import default_data_dir
+from limbic_lab.scorecard import load_candidate_run, run_blind_scorecard
 from limbic_lab.server import create_app
 from limbic_lab.sidecar import SidecarModel
 from limbic_lab.train import LoRAConfig, TrainConfig
@@ -46,6 +48,16 @@ def _cmd_extract(args: argparse.Namespace) -> None:
                 db_path=db_path,
                 min_user_turns=args.min_user_turns,
                 max_sessions=per_source_max,
+            )
+        )
+    if args.source == "claude-code" or args.claude_dir:
+        c_dir = Path(args.claude_dir or args.input).expanduser()
+        groups.append(
+            extract_claude_code_sessions(
+                projects_dir=c_dir,
+                min_user_turns=args.min_user_turns,
+                max_sessions=per_source_max,
+                before_iso=args.before_iso,
             )
         )
     if args.source == "generic" or args.generic_input:
@@ -206,7 +218,11 @@ def _cmd_consolidate(args: argparse.Namespace) -> None:
 
 def _cmd_absorb(args: argparse.Namespace) -> None:
     data_dir = Path(args.data_dir).expanduser()
-    train_eps, _ = load_split(data_dir)
+    if args.train_episodes:
+        from limbic_lab.extract import read_episodes_jsonl
+        train_eps = read_episodes_jsonl(Path(args.train_episodes).expanduser())
+    else:
+        train_eps, _ = load_split(data_dir)
     if args.max_train_turns:
         train_eps = train_eps[-args.max_train_turns :]
 
@@ -242,6 +258,36 @@ def _cmd_absorb(args: argparse.Namespace) -> None:
         ),
     )
     print(json.dumps(stats, indent=2))
+
+
+def _cmd_scorecard(args: argparse.Namespace) -> None:
+    data_dir = Path(args.data_dir).expanduser()
+    eval_path = (
+        Path(args.eval_episodes).expanduser()
+        if args.eval_episodes
+        else data_dir / "eval_episodes.jsonl"
+    )
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else data_dir / "runs" / "suite-scorecard"
+    runs = []
+    for spec in args.run:
+        # Format: label=path[:field]
+        label, rest = spec.split("=", 1)
+        if "::" in rest:
+            p_str, field = rest.rsplit("::", 1)
+        else:
+            p_str, field = rest, "auto"
+        runs.append(load_candidate_run(label.strip(), Path(p_str).expanduser(), field=field.strip()))
+
+    summary = run_blind_scorecard(
+        runs=runs,
+        eval_episodes_path=eval_path,
+        out_dir=out_dir,
+        judge_url=args.judge_url,
+        judge_model=args.judge_model,
+        judge_api_key=args.judge_api_key,
+        judge_workers=args.judge_workers,
+    )
+    print(json.dumps({"out_dir": str(out_dir), **summary}, indent=2))
 
 
 def _cmd_serve(args: argparse.Namespace) -> None:
@@ -315,10 +361,12 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ext = sub.add_parser("extract")
-    p_ext.add_argument("--source", choices=["antigravity", "omb-sqlite", "generic", "multi"], default="multi")
+    p_ext.add_argument("--source", choices=["antigravity", "omb-sqlite", "claude-code", "generic", "multi"], default="multi")
     p_ext.add_argument("--transcript-dir", default="~/.gemini/antigravity/brain")
     p_ext.add_argument("--antigravity-dir", default="")
     p_ext.add_argument("--omb-db", default="")
+    p_ext.add_argument("--claude-dir", default="")
+    p_ext.add_argument("--before-iso", default="")
     p_ext.add_argument("--generic-input", default="")
     p_ext.add_argument("--input", default="")
     p_ext.add_argument("--min-user-turns", type=int, default=2)
@@ -358,6 +406,7 @@ def main() -> None:
     _add_model_args(p_abs)
     p_abs.add_argument("--run-id", default="")
     p_abs.add_argument("--start-adapter", default="")
+    p_abs.add_argument("--train-episodes", default="")
     p_abs.add_argument("--max-train-turns", type=int, default=0)
     p_abs.add_argument("--chunk-tokens", type=int, default=1024)
     p_abs.add_argument("--overlap-tokens", type=int, default=64)
@@ -367,6 +416,17 @@ def main() -> None:
     p_abs.add_argument("--epochs", type=int, default=1)
     p_abs.add_argument("--recency-tail-fraction", type=float, default=0.3)
     p_abs.set_defaults(func=_cmd_absorb)
+
+    p_sc = sub.add_parser("scorecard")
+    p_sc.add_argument("--run", action="append", required=True, help="label=path/to/comparison.json[::field]")
+    p_sc.add_argument("--eval-episodes", default="")
+    p_sc.add_argument("--out-dir", default="")
+    p_sc.add_argument("--judge-url", default=os.environ.get("LIMBIC_JUDGE_URL", ""))
+    p_sc.add_argument("--judge-model", default=os.environ.get("LIMBIC_JUDGE_MODEL", ""))
+    p_sc.add_argument("--judge-api-key", default=os.environ.get("LIMBIC_JUDGE_API_KEY", "not-needed"))
+    p_sc.add_argument("--judge-workers", type=int, default=4)
+    p_sc.add_argument("--data-dir", default=str(default_data_dir()))
+    p_sc.set_defaults(func=_cmd_scorecard)
 
     p_srv = sub.add_parser("serve")
     _add_model_args(p_srv)

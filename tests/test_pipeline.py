@@ -15,6 +15,7 @@ from limbic_lab.consolidate import build_consolidation_batches, compute_recency_
 from limbic_lab.extract import (
     clean_user_input,
     extract_antigravity_sessions,
+    extract_claude_code_sessions,
     extract_generic_jsonl,
     extract_omb_sqlite_sessions,
     merge_sessions_chronologically,
@@ -24,6 +25,7 @@ from limbic_lab.judge import parse_judge_json, sanitize_judge_text
 from limbic_lab.prompts import BASE_INSTRUCTION_HEADER, reformat_prompt_for_base
 from limbic_lab.replay import _should_accept_silence, select_diverse_turns
 from limbic_lab.schema import ContextTurn, PreferencePair, TurnEpisode
+from limbic_lab.scorecard import parse_scorecard_json
 from limbic_lab.train import (
     LoRAConfig,
     TrainConfig,
@@ -444,4 +446,35 @@ def test_absorb_formatting_and_chunking() -> None:
     assert "Whisper" not in base_prompt
     assert base_prompt.endswith("\n\nHunch:\n")
     assert "New user message:\nhi" in base_prompt
+
+
+def test_extract_claude_code_and_scorecard_parse(tmp_path: Path) -> None:
+    proj = tmp_path / "proj-a"
+    proj.mkdir()
+    p = proj / "sess1.jsonl"
+    events = [
+        {"type": "user", "sessionId": "cc-1", "timestamp": "2026-12-10T01:00:00Z", "message": {"role": "user", "content": "check tests"}},
+        {"type": "assistant", "sessionId": "cc-1", "timestamp": "2026-12-10T01:00:10Z", "message": {"role": "assistant", "content": [{"type": "thinking", "text": "hmm"}, {"type": "text", "text": "All 5 pass."}]}},
+        {"type": "user", "sessionId": "cc-1", "timestamp": "2026-12-10T01:00:20Z", "message": {"role": "user", "content": [{"type": "tool_result", "content": "ignored"}]}},
+        {"type": "user", "sessionId": "cc-1", "timestamp": "2026-12-10T01:01:00Z", "message": {"role": "user", "content": "ship it"}},
+        {"type": "assistant", "sessionId": "cc-1", "timestamp": "2026-12-10T01:01:10Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Pushed."}]}},
+    ]
+    p.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    sessions = extract_claude_code_sessions(tmp_path, min_user_turns=2, before_iso="2026-12-15T00:00:00Z")
+    assert len(sessions) == 1
+    assert len(sessions[0]) == 2
+    assert sessions[0][0].source == "claude_code"
+    assert sessions[0][0].assistant_reply == "All 5 pass."
+    assert sessions[0][0].user_followup == "ship it"
+
+    filtered = extract_claude_code_sessions(tmp_path, min_user_turns=2, before_iso="2026-12-09T00:00:00Z")
+    assert filtered == []
+
+    parsed = parse_scorecard_json(
+        '```json\n{"scores": {"A": {"confabulated": 0, "unstated_recall": 1, "usefulness": 2, "note": "good"}, "B": {"confabulated": 1, "unstated_recall": 0, "usefulness": 0}}}\n```',
+        ["A", "B"],
+    )
+    assert parsed["A"]["usefulness"] == 2
+    assert parsed["B"]["confabulated"] == 1
 
