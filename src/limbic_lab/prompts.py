@@ -17,7 +17,16 @@ SIDECAR_SYSTEM_PROMPT = (
     "Otherwise emit 1 or 2 terse plain lines (no greeting, no filler, no answering the request)."
 )
 
-BASE_ZERO_SHOT_HEADER = "[Associative Memory Readout]\n"
+BASE_INSTRUCTION_HEADER = (
+    "Task: Associative memory sidecar firing before a main assistant responds.\n"
+    "Rules:\n"
+    "- Emit 1 or 2 terse plain lines of verified cross-session memory: known user habits, "
+    "preferences, existing local setup, or where to check first.\n"
+    "- NEVER invent or guess facts, software descriptions, IP addresses, ports, or file paths "
+    "you are not sure about.\n"
+    "- Do not answer the user's request directly or roleplay as the user.\n"
+    "- If nothing genuinely unstated and reliable comes to mind, output: NONE\n\n"
+)
 
 JUDGE_SYSTEM_PROMPT = (
     "You are a stateless, strictly objective training-data gate for an associative memory sidecar.\n"
@@ -44,9 +53,11 @@ JUDGE_SYSTEM_PROMPT = (
     "cross-session habit, preference, or associative pointer AND NONE of the candidates surfaced it. "
     "Write 1 or 2 terse associative lines (no brittle IPs/ports/one-off paths, never restating Q) into 'chosen', "
     "and put the failed S_live into 'rejected'.\n"
-    "- Return action='silence' if NO reusable cross-session lesson emerged on this turn, AND S_live is NOT 'NONE' "
-    "because S_live confabulated an unsupported/false claim (fake IP, path, tool, or invented past habit) or "
-    "emitted unhelpful filler. Set chosen='NONE' and rejected=S_live.\n"
+    "- Return action='silence' ONLY if NO reusable cross-session lesson emerged on this turn AND S_live "
+    "actively confabulated a FALSE or UNSUPPORTED factual claim (e.g. invented an IP, port, file path, "
+    "host architecture, or false description of a tool/user). Do NOT use 'silence' merely because S_live "
+    "was slightly obvious or redundant — use 'skip' for harmless/routine turns so we do not over-suppress recall. "
+    "When using 'silence', set chosen='NONE' and rejected=S_live.\n"
     "- Return action='skip' if S_live already output 'NONE' appropriately on a routine turn, OR if the turn is "
     "ambiguous/routine with no clear error or lesson to train on.\n\n"
     "Respond with a single JSON object matching this exact schema:\n"
@@ -99,7 +110,7 @@ def format_sidecar_prompt(
     )
     if mode == "base":
         return (
-            f"{BASE_ZERO_SHOT_HEADER}"
+            f"{BASE_INSTRUCTION_HEADER}"
             f"Recent context:\n{ctx_block}\n\n"
             f"New user message:\n{query.strip()}\n\n"
             "Hunch:\n"
@@ -134,18 +145,18 @@ def format_sidecar_prompt(
 
 
 def reformat_prompt_for_base(prompt: str) -> str:
-    """Converts an instruct-templated sidecar prompt into clean zero-shot base completion format."""
-    if prompt.startswith(BASE_ZERO_SHOT_HEADER):
+    """Converts an instruct-templated sidecar prompt into clean instruction-guided base completion format."""
+    if prompt.startswith(BASE_INSTRUCTION_HEADER):
         return prompt
     start = prompt.find("Recent context:\n")
     if start == -1:
-        return BASE_ZERO_SHOT_HEADER + prompt.strip() + "\n\nHunch:\n"
+        return BASE_INSTRUCTION_HEADER + prompt.strip() + "\n\nHunch:\n"
     body = prompt[start:]
     for end_marker in ("\n\nHunch", "<turn|>", "<end_of_turn>", "<|eot_id|>", "<|im_end|>"):
         cut = body.find(end_marker)
         if cut != -1:
             body = body[:cut]
-    return f"{BASE_ZERO_SHOT_HEADER}{body.strip()}\n\nHunch:\n"
+    return f"{BASE_INSTRUCTION_HEADER}{body.strip()}\n\nHunch:\n"
 
 
 def build_judge_messages(

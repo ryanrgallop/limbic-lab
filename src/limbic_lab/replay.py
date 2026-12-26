@@ -4,6 +4,7 @@ import json
 import random
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -47,9 +48,10 @@ def _build_fixed_val_pairs(
     eval_episodes: list[TurnEpisode],
     candidate_count: int,
     max_hunch_tokens: int,
+    judge_workers: int = 4,
 ) -> list[PreferencePair]:
     """Creates a frozen held-out preference set using only untrained base samples before any LoRA step."""
-    pairs: list[PreferencePair] = []
+    prepared: list[tuple[TurnEpisode, str, str, list[str]]] = []
     for ep in eval_episodes:
         prompt = sidecar.format_prompt(ep.context_turns, ep.query)
         live = sidecar.generate_hunch(
@@ -63,6 +65,10 @@ def _build_fixed_val_pairs(
             count=candidate_count,
             max_tokens=max_hunch_tokens,
         )
+        prepared.append((ep, prompt, live, cands))
+
+    def _eval_one(item: tuple[TurnEpisode, str, str, list[str]]):
+        ep, prompt, live, cands = item
         verdict = judge.evaluate(
             episode=ep,
             live_hunch=live,
@@ -70,6 +76,16 @@ def _build_fixed_val_pairs(
             max_context_turns=sidecar.max_context_turns,
             max_context_chars=sidecar.max_context_chars,
         )
+        return ep, prompt, verdict
+
+    if judge_workers > 1 and len(prepared) > 1:
+        with ThreadPoolExecutor(max_workers=judge_workers) as pool:
+            results = list(pool.map(_eval_one, prepared))
+    else:
+        results = [_eval_one(item) for item in prepared]
+
+    pairs: list[PreferencePair] = []
+    for ep, prompt, verdict in results:
         if verdict.action != "skip":
             pairs.append(
                 PreferencePair(
@@ -110,6 +126,7 @@ def run_offline_replay(
     update_every: int = 2,
     val_every: int = 4,
     max_silence_ratio: float = 0.3,
+    judge_workers: int = 4,
     seed: int = 42,
 ) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -123,6 +140,7 @@ def run_offline_replay(
         eval_episodes=eval_episodes,
         candidate_count=candidate_count,
         max_hunch_tokens=max_hunch_tokens,
+        judge_workers=judge_workers,
     )
     (run_dir / "val_pairs.jsonl").write_text(
         "\n".join(json.dumps(p.to_dict(), ensure_ascii=False) for p in val_pairs)
@@ -190,76 +208,93 @@ def run_offline_replay(
             )
         return metrics
 
+    chunk_size = max(1, judge_workers)
     with events_path.open("w", encoding="utf-8") as log_fh:
-        for idx, ep in enumerate(train_episodes):
-            prompt = sidecar.format_prompt(ep.context_turns, ep.query)
-            t0 = time.perf_counter()
-            live_hunch = sidecar.generate_hunch(prompt, max_tokens=max_hunch_tokens)
-            hunch_latencies.append(time.perf_counter() - t0)
-            candidates = sidecar.sample_candidates(
-                prompt,
-                count=candidate_count,
-                max_tokens=max_hunch_tokens,
-            )
-            verdict = judge.evaluate(
-                episode=ep,
-                live_hunch=live_hunch,
-                candidate_hunches=candidates,
-                max_context_turns=sidecar.max_context_turns,
-                max_context_chars=sidecar.max_context_chars,
-            )
+        for chunk_start in range(0, len(train_episodes), chunk_size):
+            chunk = train_episodes[chunk_start : chunk_start + chunk_size]
+            prepared: list[tuple[int, TurnEpisode, str, str, list[str]]] = []
+            for offset, ep in enumerate(chunk):
+                idx = chunk_start + offset
+                prompt = sidecar.format_prompt(ep.context_turns, ep.query)
+                t0 = time.perf_counter()
+                live_hunch = sidecar.generate_hunch(prompt, max_tokens=max_hunch_tokens)
+                hunch_latencies.append(time.perf_counter() - t0)
+                candidates = sidecar.sample_candidates(
+                    prompt,
+                    count=candidate_count,
+                    max_tokens=max_hunch_tokens,
+                )
+                prepared.append((idx, ep, prompt, live_hunch, candidates))
 
-            event = {
-                "step": idx,
-                "session_id": ep.session_id,
-                "turn_index": ep.turn_index,
-                "live_hunch": live_hunch,
-                "candidates": candidates,
-                "action": verdict.action,
-                "reason": verdict.reason,
-                "chosen": verdict.chosen,
-                "rejected": verdict.rejected,
-            }
+            def _judge_item(item: tuple[int, TurnEpisode, str, str, list[str]]):
+                idx, ep, prompt, live_hunch, candidates = item
+                verdict = judge.evaluate(
+                    episode=ep,
+                    live_hunch=live_hunch,
+                    candidate_hunches=candidates,
+                    max_context_turns=sidecar.max_context_turns,
+                    max_context_chars=sidecar.max_context_chars,
+                )
+                return idx, ep, prompt, live_hunch, candidates, verdict
 
-            if verdict.action == "skip":
-                stats["skipped"] += 1
-                if verdict.reason == "judge_parse_error":
-                    stats["judge_parse_errors"] += 1
-            elif verdict.action == "silence" and not _should_accept_silence(
-                replay_buffer.pairs, max_silence_ratio
-            ):
-                stats["skipped"] += 1
-                stats["silence_capped"] += 1
-                event["action"] = "silence_capped"
+            if judge_workers > 1 and len(prepared) > 1:
+                with ThreadPoolExecutor(max_workers=judge_workers) as pool:
+                    judged_items = list(pool.map(_judge_item, prepared))
             else:
-                stats[verdict.action] += 1
-                pair = PreferencePair(
-                    pair_id=uuid.uuid4().hex[:12],
-                    session_id=ep.session_id,
-                    turn_index=ep.turn_index,
-                    created_at=ep.created_at or datetime.now(timezone.utc).isoformat(),
-                    prompt=prompt,
-                    chosen=verdict.chosen,
-                    rejected=verdict.rejected,
-                    source=verdict.action,
-                    reason=verdict.reason,
-                )
-                replay_buffer.append(pair)
-                pending_new.append(pair)
+                judged_items = [_judge_item(item) for item in prepared]
 
-                if len(pending_new) >= update_every:
-                    event["train_metrics"] = _run_update(idx + 1)
+            for idx, ep, prompt, live_hunch, candidates, verdict in judged_items:
+                event = {
+                    "step": idx,
+                    "session_id": ep.session_id,
+                    "turn_index": ep.turn_index,
+                    "live_hunch": live_hunch,
+                    "candidates": candidates,
+                    "action": verdict.action,
+                    "reason": verdict.reason,
+                    "chosen": verdict.chosen,
+                    "rejected": verdict.rejected,
+                }
 
-            log_fh.write(json.dumps(event, ensure_ascii=False) + "\n")
-            log_fh.flush()
-            if (idx + 1) % 5 == 0 or idx + 1 == len(train_episodes):
-                print(
-                    f"[train {idx + 1}/{len(train_episodes)}] "
-                    f"skip={stats['skipped']} silence={stats['silence']} "
-                    f"rank={stats['ranked']} fallback={stats['grounded_fallback']} "
-                    f"updates={stats['updates']}",
-                    flush=True,
-                )
+                if verdict.action == "skip":
+                    stats["skipped"] += 1
+                    if verdict.reason == "judge_parse_error":
+                        stats["judge_parse_errors"] += 1
+                elif verdict.action == "silence" and not _should_accept_silence(
+                    replay_buffer.pairs, max_silence_ratio
+                ):
+                    stats["skipped"] += 1
+                    stats["silence_capped"] += 1
+                    event["action"] = "silence_capped"
+                else:
+                    stats[verdict.action] += 1
+                    pair = PreferencePair(
+                        pair_id=uuid.uuid4().hex[:12],
+                        session_id=ep.session_id,
+                        turn_index=ep.turn_index,
+                        created_at=ep.created_at or datetime.now(timezone.utc).isoformat(),
+                        prompt=prompt,
+                        chosen=verdict.chosen,
+                        rejected=verdict.rejected,
+                        source=verdict.action,
+                        reason=verdict.reason,
+                    )
+                    replay_buffer.append(pair)
+                    pending_new.append(pair)
+
+                    if len(pending_new) >= update_every:
+                        event["train_metrics"] = _run_update(idx + 1)
+
+                log_fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+                log_fh.flush()
+                if (idx + 1) % 5 == 0 or idx + 1 == len(train_episodes):
+                    print(
+                        f"[train {idx + 1}/{len(train_episodes)}] "
+                        f"skip={stats['skipped']} silence={stats['silence']} "
+                        f"rank={stats['ranked']} fallback={stats['grounded_fallback']} "
+                        f"updates={stats['updates']}",
+                        flush=True,
+                    )
 
         if pending_new:
             _run_update(len(train_episodes))

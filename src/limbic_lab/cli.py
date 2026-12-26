@@ -103,10 +103,11 @@ def _cmd_replay(args: argparse.Namespace) -> None:
     run_id = args.run_id or datetime.now(timezone.utc).strftime("run-%Y%m%d-%H%M%S")
     run_dir = data_dir / "runs" / run_id
     adapter_dir = run_dir / "adapter"
+    start_adapter = Path(args.start_adapter).expanduser() if args.start_adapter else adapter_dir
 
     sidecar = SidecarModel(
         model_id=args.model,
-        adapter_dir=adapter_dir,
+        adapter_dir=start_adapter,
         lora_cfg=LoRAConfig(
             num_layers=args.lora_layers,
             rank=args.lora_rank,
@@ -124,6 +125,7 @@ def _cmd_replay(args: argparse.Namespace) -> None:
         max_context_turns=args.max_context_turns,
         max_context_chars=args.max_context_chars,
     )
+    sidecar.adapter_dir = adapter_dir
     judge = OpenAIJudgeClient(
         base_url=args.judge_url,
         model=args.judge_model,
@@ -140,6 +142,7 @@ def _cmd_replay(args: argparse.Namespace) -> None:
         update_every=args.update_every,
         val_every=args.val_every,
         max_silence_ratio=args.max_silence_ratio,
+        judge_workers=args.judge_workers,
     )
     print(json.dumps({"run_dir": str(run_dir), **stats}, indent=2))
 
@@ -328,11 +331,13 @@ def main() -> None:
     p_rep = sub.add_parser("replay")
     _add_model_args(p_rep)
     p_rep.add_argument("--run-id", default="")
+    p_rep.add_argument("--start-adapter", default="")
     p_rep.add_argument("--max-turns-per-session", type=int, default=0)
     p_rep.add_argument("--max-train-turns", type=int, default=0)
     p_rep.add_argument("--max-eval-turns", type=int, default=0)
     p_rep.add_argument("--val-every", type=int, default=4)
     p_rep.add_argument("--max-silence-ratio", type=float, default=0.3)
+    p_rep.add_argument("--judge-workers", type=int, default=4)
     p_rep.set_defaults(func=_cmd_replay)
 
     p_con = sub.add_parser("consolidate")
